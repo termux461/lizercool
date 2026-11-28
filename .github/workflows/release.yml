@@ -7,6 +7,10 @@ on:
         description: 'Exact versionName from version.properties'
         required: true
         type: string
+      use_configured_alias:
+        description: 'Use configured key alias (required only for a keystore with multiple keys)'
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -50,11 +54,15 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           KEYSTORE_B64: ${{ secrets.LIZERCOOL_RELEASE_KEYSTORE_B64 }}
-          LIZERCOOL_RELEASE_KEY_ALIAS: ${{ secrets.LIZERCOOL_RELEASE_KEY_ALIAS }}
+          USE_CONFIGURED_ALIAS: ${{ inputs.use_configured_alias }}
+          LIZERCOOL_RELEASE_KEY_ALIAS: ${{ inputs.use_configured_alias && secrets.LIZERCOOL_RELEASE_KEY_ALIAS || '' }}
           LIZERCOOL_RELEASE_STORE_PASSWORD: ${{ secrets.LIZERCOOL_RELEASE_STORE_PASSWORD }}
           LIZERCOOL_RELEASE_KEY_PASSWORD: ${{ secrets.LIZERCOOL_RELEASE_KEY_PASSWORD }}
         run: |
           : "${KEYSTORE_B64:?Configure the release keystore in GitHub Actions Secrets}"
+          if [[ "$USE_CONFIGURED_ALIAS" == true ]]; then
+            : "${LIZERCOOL_RELEASE_KEY_ALIAS:?Configure the release key alias in GitHub Actions Secrets}"
+          fi
           umask 077
           signing_dir=$(mktemp -d "$RUNNER_TEMP/lizercool-signing.XXXXXX")
           trap 'rm -rf -- "$signing_dir"' EXIT

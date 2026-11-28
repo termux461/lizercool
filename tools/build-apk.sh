@@ -80,19 +80,22 @@ if [[ "$mode" == debug ]]; then
   "$tools/apksigner" sign --ks "$keystore" --ks-key-alias androiddebugkey \
     --ks-pass pass:android --key-pass pass:android --out "$output" "$work/aligned.apk"
 elif [[ -n "${LIZERCOOL_RELEASE_KEYSTORE:-}" ]]; then
-  : "${LIZERCOOL_RELEASE_KEY_ALIAS:?Set the release key alias}"
   : "${LIZERCOOL_RELEASE_STORE_PASSWORD:?Supply the release keystore password through the environment}"
   [[ -f "$LIZERCOOL_RELEASE_KEYSTORE" ]]
-  if [[ "$LIZERCOOL_RELEASE_KEY_ALIAS" == androiddebugkey ]]; then
+  release_alias="${LIZERCOOL_RELEASE_KEY_ALIAS:-}"
+  if [[ "$release_alias" == androiddebugkey ]]; then
     printf 'The debug key cannot sign a release.\n' >&2
     exit 2
   fi
-  key_pass=()
-  if [[ -n "${LIZERCOOL_RELEASE_KEY_PASSWORD:-}" ]]; then
-    key_pass=(--key-pass env:LIZERCOOL_RELEASE_KEY_PASSWORD)
+  signer_options=()
+  if [[ -n "$release_alias" ]]; then
+    signer_options+=(--ks-key-alias "$release_alias")
   fi
-  "$tools/apksigner" sign --ks "$LIZERCOOL_RELEASE_KEYSTORE" --ks-key-alias "$LIZERCOOL_RELEASE_KEY_ALIAS" \
-    --ks-pass env:LIZERCOOL_RELEASE_STORE_PASSWORD "${key_pass[@]}" --out "$work/signed.apk" "$work/aligned.apk"
+  if [[ -n "${LIZERCOOL_RELEASE_KEY_PASSWORD:-}" ]]; then
+    signer_options+=(--key-pass env:LIZERCOOL_RELEASE_KEY_PASSWORD)
+  fi
+  "$tools/apksigner" sign --ks "$LIZERCOOL_RELEASE_KEYSTORE" --ks-pass env:LIZERCOOL_RELEASE_STORE_PASSWORD \
+    "${signer_options[@]}" --out "$work/signed.apk" "$work/aligned.apk"
   certificate="$("$tools/apksigner" verify --print-certs "$work/signed.apk")"
   if [[ "$certificate" == *'CN=Android Debug'* ]]; then
     printf 'An Android debug certificate cannot sign the release.\n' >&2

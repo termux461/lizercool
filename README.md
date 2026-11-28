@@ -113,7 +113,7 @@ ANDROID_HOME=/path/to/android-sdk ./tools/build-release.sh
 | Переменная | Значение |
 | --- | --- |
 | `LIZERCOOL_RELEASE_KEYSTORE` | Путь к вашему хранилищу ключей |
-| `LIZERCOOL_RELEASE_KEY_ALIAS` | Псевдоним ключа подписи |
+| `LIZERCOOL_RELEASE_KEY_ALIAS` | Псевдоним ключа подписи, если в хранилище несколько закрытых ключей |
 | `LIZERCOOL_RELEASE_STORE_PASSWORD` | Пароль хранилища из менеджера секретов |
 | `LIZERCOOL_RELEASE_KEY_PASSWORD` | Пароль самого ключа, если он отличается |
 
@@ -161,7 +161,7 @@ Release-версия Lizercool проверяет обновление при о
 | Secret | Что сохранить |
 | --- | --- |
 | `LIZERCOOL_RELEASE_KEYSTORE_B64` | Release-keystore в Base64 |
-| `LIZERCOOL_RELEASE_KEY_ALIAS` | Псевдоним release-ключа |
+| `LIZERCOOL_RELEASE_KEY_ALIAS` | Псевдоним release-ключа для хранилища с несколькими закрытыми ключами |
 | `LIZERCOOL_RELEASE_STORE_PASSWORD` | Пароль keystore |
 | `LIZERCOOL_RELEASE_KEY_PASSWORD` | Пароль ключа, если отличается |
 
@@ -172,7 +172,10 @@ base64 -w0 < /path/to/release.p12 | gh secret set LIZERCOOL_RELEASE_KEYSTORE_B64
 ```
 
 Для публикации выберите **Actions → Publish Android release → Run workflow**,
-ветку `main` и значение `versionName` из `version.properties`. Workflow публикует
+ветку `main` и значение `versionName` из `version.properties`. Подписывающий
+инструмент автоматически выбирает единственный закрытый ключ. Для хранилища
+с несколькими ключами укажите псевдоним в секрете и включите **Use configured key alias**.
+Workflow публикует
 подписанные `lizercool-<версия>-universal.apk` и
 `lizercool-<версия>-arm64-v8a.apk` в GitHub Release с тегом `v<версия>`.
 Для следующего Release увеличьте и `versionName`, и `versionCode`.
