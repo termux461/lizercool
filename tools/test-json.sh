@@ -7,11 +7,24 @@ mkdir -p "$cache"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 test_json="$cache/json.jar"
+verify_json() {
+  printf '%s  %s\n' 3cf6cd6892e32e2b4c1c39e0f52f5248a2f5b37646fdfbb79a66b46b618414ed "$1" | sha256sum -c -
+}
 if [[ ! -f "$test_json" ]]; then
-  curl -fsSL --retry 2 https://repo.maven.apache.org/maven2/org/json/json/20240303/json-20240303.jar -o "$work/json.jar"
-  mv "$work/json.jar" "$test_json"
+  jar_path="org/json/json/20240303/json-20240303.jar"
+  for base in https://repo.maven.apache.org/maven2 https://maven-central.storage-download.googleapis.com/maven2; do
+    if curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 8 --max-time 30 --retry 1 \
+      "$base/$jar_path" -o "$work/json.jar" && verify_json "$work/json.jar"; then
+      mv "$work/json.jar" "$test_json"
+      break
+    fi
+  done
+  if [[ ! -f "$test_json" ]]; then
+    printf 'Could not download the pinned org.json test JAR.\n' >&2
+    exit 1
+  fi
 fi
-printf '%s  %s\n' 3cf6cd6892e32e2b4c1c39e0f52f5248a2f5b37646fdfbb79a66b46b618414ed "$test_json" | sha256sum -c -
+verify_json "$test_json"
 aar="$android_dir/app/libs/libXray.aar"
 if [[ ! -f "$aar" ]]; then "$android_dir/tools/fetch-xray.sh"; fi
 "$android_dir/tools/fetch-xray.sh" --verify
