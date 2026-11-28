@@ -37,6 +37,19 @@ public final class SubscriptionAudit {
     }
 
     public static void main(String[] args) throws Exception {
+        try {
+            Xray.parseServers("{\"outbounds\":[{\"protocol\":\"vless\"}]}", "active-fixture");
+            throw new AssertionError("An incomplete list cannot confirm server membership");
+        } catch (Xray.SubscriptionFormat failure) {
+            check(!failure.emptyList, "An incomplete VLESS entry cannot confirm removal");
+        }
+        try {
+            Xray.parseServers("[]", "active-fixture");
+            throw new AssertionError("An empty list cannot confirm server membership");
+        } catch (Xray.SubscriptionFormat failure) {
+            check(failure.emptyList, "An explicitly empty list confirms removal");
+        }
+
         var raw = server("tcp", true);
         var grpc = server("grpc", false);
         var xhttp = server("xhttp", false);
@@ -50,7 +63,7 @@ public final class SubscriptionAudit {
         chained.getJSONObject("streamSettings").put("sockopt", new JSONObject().put("dialerProxy", "other"));
         var helper = new JSONObject().put("tag", "direct").put("protocol", "freedom");
         var docs = new JSONArray()
-            .put(new JSONObject().put("remarks", "Берлин").put("outbounds", new JSONArray().put(raw).put(helper))
+            .put(new JSONObject().put("remarks", "🇩🇪 Берлин").put("outbounds", new JSONArray().put(raw).put(helper))
                 .put("inbounds", new JSONArray().put(new JSONObject().put("port", 1080)))
                 .put("routing", new JSONObject().put("rules", new JSONArray())).put("env", new JSONObject().put("remote", true)))
             .put(new JSONObject().put("remarks", "Хельсинки").put("outbounds", new JSONArray().put(grpc)))
@@ -58,7 +71,17 @@ public final class SubscriptionAudit {
             .put(new JSONObject().put("outbounds", new JSONArray().put(xhttp).put(invalid).put(chained)));
         var results = Xray.parseServers("\uFEFF \n" + docs);
         check(results.size() == 3, "Keep real outbounds, deduplicate, skip helper and dependent configs");
-        check(results.get(0).name().equals("Берлин"), "Read remarks from the config");
+        check(results.get(0).name().equals("Берлин") && "DE".equals(results.get(0).countryCode()),
+            "Read the country from subscription remarks without using flags as UI icons");
+        check(results.get(1).country().isEmpty(), "Do not invent a country for unlabelled servers");
+        var latencies = new java.util.HashMap<String, Integer>();
+        check(Xray.fastestReachable(results, latencies, 0) == -1, "Auto selection keeps the current choice if no probe responded");
+        latencies.put(results.get(0).fingerprint(), -1);
+        latencies.put(results.get(1).fingerprint(), 30);
+        latencies.put(results.get(2).fingerprint(), 15);
+        check(Xray.fastestReachable(results, latencies, 1) == 2, "Auto selection uses the fastest real response");
+        latencies.put(results.get(1).fingerprint(), 15);
+        check(Xray.fastestReachable(results, latencies, 2) == 2, "Equal results retain the selected server");
         check(results.get(1).outbound().getJSONObject("settings").getString("address").equals(ADDRESS),
             "Preserve current VLESS settings");
         check(results.get(0).outbound().getJSONObject("settings").has("vnext"), "Preserve legacy VLESS settings");
@@ -89,36 +112,20 @@ public final class SubscriptionAudit {
         }
         expectRejected("[]", true);
         expectRejected("{\"outbounds\":[]}", true);
-        var policy = new RoutePolicy(Arrays.asList(
-            new RoutePolicy.Rule(true, ".ru", RoutePolicy.Action.DIRECT, true),
-            new RoutePolicy.Rule(true, ".com", RoutePolicy.Action.VPN, true),
-            new RoutePolicy.Rule(false, "example.com", RoutePolicy.Action.DIRECT, true),
-            new RoutePolicy.Rule(true, ".uk", RoutePolicy.Action.DIRECT, true),
-            new RoutePolicy.Rule(true, ".co.uk", RoutePolicy.Action.VPN, true),
-            new RoutePolicy.Rule(true, ".рф", RoutePolicy.Action.DIRECT, true)), RoutePolicy.Action.VPN, true, false);
-        check(RoutePolicy.defaults().killSwitch, "Kill Switch default");
-        var xrayRules = policy.xrayRules();
-        String[] domains = {"full:example.com", "domain:xn--p1ai", "domain:co.uk", "domain:com", "domain:ru", "domain:uk"};
-        String[] tags = {"direct", "direct", "vpn", "vpn", "direct", "direct"};
-        check(xrayRules.length() == domains.length + 1, "Domain rules and fallback");
-        for (int i = 0; i < domains.length; i++) {
-            JSONObject rule = xrayRules.getJSONObject(i);
-            check(rule.getJSONArray("domain").getString(0).equals(domains[i]), "Exact host first, then longest domain suffix");
-            check(rule.getString("outboundTag").equals(tags[i]), "Use configured domain route");
-        }
-        check(xrayRules.getJSONObject(domains.length).getString("outboundTag").equals("vpn"), "Fallback route");
-        var local = RoutePolicy.fromJson(new RoutePolicy(policy.rules, policy.fallback, true, true).toJson());
-        var lanRule = local.xrayRules().getJSONObject(domains.length);
-        check(local.lanDirect && lanRule.getString("outboundTag").equals("direct") && lanRule.getJSONArray("ip").length() == 6,
-            "Optional LAN route covers IPv4 and IPv6 ahead of fallback");
-        var previousPolicy = policy.toJson();
-        previousPolicy.remove("lanDirect");
-        check(!RoutePolicy.fromJson(previousPolicy).lanDirect,
-            "Old routing preferences default to protecting the LAN");
+        RoutePolicy policy = checkRoutes();
         InetAddress ipv4 = InetAddress.getByName("192.0.2.10");
         InetAddress ipv6 = InetAddress.getByName("2001:db8::10");
         Xray.PeerLookup dualStack = host -> new InetAddress[]{ipv6, ipv4};
         checkNullXhttpExtra(xhttp, policy, dualStack, args.length == 1 ? Path.of(args[0]) : null);
+        var resolvedProbe = Xray.resolveServer(results.get(0).outbound(), dualStack);
+        var preflight = Xray.preflightConfig(resolvedProbe, 18081, "fixture");
+        check(preflight.optJSONObject("env") == null && preflight.getJSONArray("inbounds").length() == 1
+            && preflight.getJSONArray("inbounds").getJSONObject(0).getString("listen").equals("127.0.0.1"),
+            "Blocked TUN remains unread until the VPN health probe succeeds");
+        check(preflight.getJSONArray("outbounds").length() == 2
+            && preflight.getJSONArray("outbounds").getJSONObject(0).getString("protocol").equals("blackhole")
+            && preflight.getJSONObject("routing").getJSONArray("rules").length() == 1, "Preflight cannot use any direct route");
+        if (args.length == 1) Files.writeString(Path.of(args[0], "preflight.json"), preflight.toString());
         for (int i = 0; i < results.size(); i++) {
             var resolved = Xray.resolveServer(results.get(i).outbound(), dualStack);
             var config = Xray.config(resolved, policy, 17, 18081, "tunnel-test-credential");
@@ -138,6 +145,13 @@ public final class SubscriptionAudit {
                 "Health proxy tests only the VPN outbound and has no direct fallback");
             check(localRules.getJSONObject(4)
                 .getJSONArray("domain").getString(0).equals("full:example.com"), "Keep local rule order");
+            var dnsOut = config.getJSONArray("outbounds").getJSONObject(2);
+            check(dnsOut.getJSONObject("settings").getJSONArray("rules").getJSONObject(0).getString("qType").equals("1,28")
+                && dnsOut.getJSONObject("streamSettings").getJSONObject("sockopt").getString("dialerProxy").equals("vpn"),
+                "Address DNS uses DoH and other query types can only dial the public resolver via VLESS");
+            check("53".equals(localRules.getJSONObject(0).getString("port"))
+                && "dns-out".equals(localRules.getJSONObject(0).getString("outboundTag"))
+                && "vpn".equals(localRules.getJSONObject(1).getString("outboundTag")), "DNS is handled before direct rules");
             if (args.length == 1) Files.writeString(Path.of(args[0], "config-" + i + ".json"), config.toString());
         }
         var probe = Xray.proxyProbeConfig(results.stream().map(Xray.Server::outbound).toList(),
@@ -180,6 +194,75 @@ public final class SubscriptionAudit {
         check(socket.getString("domainStrategy").equals("UseIP") && !race.getBoolean("prioritizeIPv6")
             && race.getInt("tryDelayMs") == 250 && race.getInt("maxConcurrentTry") == 2,
             "Prefer IPv4 without filtering IPv6 out of the connection race");
+    }
+
+    private static RoutePolicy checkRoutes() throws Exception {
+        var direct = RoutePolicy.Action.DIRECT;
+        var vpn = RoutePolicy.Action.VPN;
+        var zone = RoutePolicy.Kind.ZONE;
+        var ip = RoutePolicy.Kind.IP;
+        var policy = new RoutePolicy(Arrays.asList(
+            new RoutePolicy.Rule(zone, ".ru", direct, true),
+            new RoutePolicy.Rule(zone, ".com", vpn, true),
+            new RoutePolicy.Rule(RoutePolicy.Kind.DOMAIN, "example.com", direct, true),
+            new RoutePolicy.Rule(zone, ".uk", direct, true),
+            new RoutePolicy.Rule(zone, ".co.uk", vpn, true),
+            new RoutePolicy.Rule(zone, ".рф", direct, true),
+            new RoutePolicy.Rule(ip, "192.168.3.151/24", direct, true),
+            new RoutePolicy.Rule(ip, "192.168.3.31/32", vpn, true),
+            new RoutePolicy.Rule(ip, "2001:db8::5/64", vpn, true),
+            new RoutePolicy.Rule(ip, "2001:db8::4", direct, true),
+            new RoutePolicy.Rule(RoutePolicy.Kind.LAN, "", vpn, true),
+            new RoutePolicy.Rule(zone, ".net", direct, false)), vpn, true);
+        JSONArray generated = policy.xrayRules();
+        String[] domains = {"full:example.com", "domain:xn--p1ai", "domain:co.uk", "domain:com", "domain:ru", "domain:uk"};
+        String[] tags = {"direct", "direct", "vpn", "vpn", "direct", "direct"};
+        for (int i = 0; i < domains.length; i++) {
+            JSONObject rule = generated.getJSONObject(i);
+            check(rule.getJSONArray("domain").getString(0).equals(domains[i]), "Exact host first, then longest domain suffix");
+            check(rule.getString("outboundTag").equals(tags[i]), "Use configured domain route");
+        }
+        String[] following = {"2001:db8:0:0:0:0:0:4", "2001:db8:0:0:0:0:0:0/64", "192.168.3.31", "192.168.3.0/24"};
+        for (int i = 0; i < following.length; i++) {
+            check(generated.getJSONObject(domains.length + i).getJSONArray("ip").getString(0).equals(following[i]),
+                "Choose the longest prefix within each IP family and canonicalize network");
+        }
+        var lan = generated.getJSONObject(10);
+        check(lan.getJSONArray("ip").length() == 6 && "vpn".equals(lan.getString("outboundTag")),
+            "LAN can use VPN and covers private or link-local ranges in both families");
+        check(generated.length() == 12 && "vpn".equals(generated.getJSONObject(11).getString("outboundTag")),
+            "Ignore disabled rules and retain fallback");
+        check(RoutePolicy.fromJson(policy.toJson()).rules.equals(policy.rules), "New rule types round-trip");
+
+        RoutePolicy defaults = RoutePolicy.defaults();
+        check(defaults.killSwitch && defaults.fallback == vpn && defaults.rules.size() == 4
+            && defaults.rules.stream().allMatch(rule -> rule.action() == direct && rule.enabled())
+            && defaults.rules.stream().map(RoutePolicy.Rule::display)
+                .collect(java.util.stream.Collectors.toList()).equals(Arrays.asList(".ru", ".su", ".рф", "Локальные сети")),
+            "Fresh install routing defaults and no forced .com rule");
+
+        JSONObject legacy = new JSONObject().put("fallback", "DIRECT").put("killSwitch", false).put("lanDirect", true)
+            .put("rules", new JSONArray().put(new JSONObject().put("zone", true).put("value", "com")
+                .put("action", "VPN").put("enabled", false)));
+        RoutePolicy restored = RoutePolicy.fromJson(legacy);
+        check(restored.fallback == direct && !restored.killSwitch && restored.rules.size() == 2
+            && restored.rules.get(0).kind() == zone && !restored.rules.get(0).enabled()
+            && restored.rules.get(1).kind() == RoutePolicy.Kind.LAN && restored.rules.get(1).action() == direct,
+            "Preserve explicit legacy .com, fallback and LAN choices");
+        legacy.remove("lanDirect");
+        check(RoutePolicy.fromJson(legacy).rules.size() == 1, "Do not add default LAN bypass to legacy user settings");
+        for (String invalid : Arrays.asList("example.org", "2001::/129", "192.0.2.1/33", "192.0.256.1", "fe80::1%wlan0")) {
+            try {
+                new RoutePolicy.Rule(ip, invalid, direct, true);
+                throw new AssertionError("Accepted invalid IP input");
+            } catch (IllegalArgumentException expected) { }
+        }
+        try {
+            new RoutePolicy(Arrays.asList(new RoutePolicy.Rule(ip, "192.0.2.1/24", direct, true),
+                new RoutePolicy.Rule(ip, "192.0.2.8/24", vpn, true)), vpn, true);
+            throw new AssertionError("Accepted duplicate canonical network");
+        } catch (IllegalArgumentException expected) { }
+        return policy;
     }
 
     private static void checkNullXhttpExtra(JSONObject original, RoutePolicy policy, Xray.PeerLookup lookup, Path fixtures) throws Exception {

@@ -6,13 +6,15 @@ import java.io.IOException;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.net.HttpURLConnection;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLConnection;
 import java.net.URLStreamHandler;
 import java.net.UnknownHostException;
 import java.security.GeneralSecurityException;
-import java.time.OffsetDateTime;
+import java.time.Instant;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -35,13 +37,41 @@ public final class ApiAudit {
         checkAccountResponses();
         checkSubscriptionOrigin();
         checkProtectionCommitFailure();
+        checkUnavailableKeystore();
         checkSignInMessages();
         checkAccountRequestRouting();
+        checkProbeCancellation();
         if (!LizercoolApi.validSessionCookie("session=fixture.v1"))
             throw new AssertionError("Session tokens may contain dots");
         if (LizercoolApi.validSessionCookie("session=fixture.v1; other=fixture"))
             throw new AssertionError("Unexpected cookie syntax");
-        System.out.println("Remnawave access control audit passed for HWID, HTTP status, incomplete accounts and URL checks.");
+        System.out.println("Remnawave and session audit passed for leases, revocation, incomplete replies, Keystore and routing.");
+    }
+
+    private static void checkUnavailableKeystore() {
+        // The host JVM has no AndroidKeyStore provider. Treat that as a temporary read failure.
+        SharedPreferences prefs = proxy(SharedPreferences.class, (self, method, args) -> {
+            if (method.getName().equals("getString")) return "fixture:fixture";
+            throw new AssertionError("Temporary Keystore failure must not write preferences");
+        });
+        SessionStore.Session session = new SessionStore(prefs).session();
+        if (!session.unavailable() || !session.cookie().isEmpty()) {
+            throw new AssertionError("Temporary Keystore failure must retain the sealed session");
+        }
+    }
+
+    private static void checkProbeCancellation() throws IOException {
+        try (var listener = new ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress());
+             var local = new Socket(listener.getInetAddress(), listener.getLocalPort());
+             var peer = listener.accept()) {
+            var cancellation = new ProxyGet.Cancellation();
+            cancellation.add(local);
+            cancellation.cancel();
+            peer.setSoTimeout(1_000);
+            if (!local.isClosed() || peer.getInputStream().read() != -1) {
+                throw new AssertionError("Stopping VPN closes an existing probe socket");
+            }
+        }
     }
 
     private static void checkAccountRequestRouting() throws IOException {
@@ -138,31 +168,62 @@ public final class ApiAudit {
     }
 
     private static void checkAccountResponses() throws Exception {
+        Instant serverTime = Instant.parse("2031-01-01T00:00:00Z");
+        long startedAt = 5_000;
         var active = new JSONObject().put("subscription_status", "active")
-            .put("expires_at", OffsetDateTime.now().plusDays(1).toString())
+            .put("expires_at", serverTime.plusSeconds(3600).toString())
             .put("subscription_url", "https://sub.lizercoolvpn.space/sub/example");
-        if (!LizercoolApi.parseAccount(active).active()) throw new AssertionError("Valid active account");
+        var verified = LizercoolApi.parseAccount(active, serverTime, startedAt);
+        long deadline = startedAt + 120_000;
+        if (!verified.activeAt(startedAt) || verified.lease().deadline() != deadline || verified.activeAt(deadline)
+                || verified.activeAt(startedAt - 1)) throw new AssertionError("Monotonic expiry, legacy cap and elapsed reset");
+        // The wall clock can move backwards after the response. Only elapsed time controls the lease.
+        Instant rolledBackWallClock = serverTime.minusSeconds(86_400);
+        if (!rolledBackWallClock.isBefore(serverTime) || verified.activeAt(deadline + 1)) {
+            throw new AssertionError("A wall-clock rollback cannot revive the lease");
+        }
+        if (LizercoolApi.parseAccount(active, null, startedAt).lease() != null) {
+            throw new AssertionError("No authorization without authenticated time");
+        }
+        var explicit = new JSONObject(active.toString()).put("server_time", serverTime.toString())
+            .put("lease_expires_at", serverTime.plusSeconds(11).toString());
+        var shorter = LizercoolApi.parseAccount(explicit, null, startedAt);
+        if (shorter.lease().deadline() != startedAt + 10_000 || shorter.activeAt(startedAt + 10_000)) {
+            throw new AssertionError("Explicit shorter lease and conservative timestamp precision");
+        }
+        var endsFirst = AccessLease.fromServer(startedAt, serverTime, serverTime.plusSeconds(6), serverTime.plusSeconds(11));
+        if (endsFirst.deadline() != startedAt + 5_000) throw new AssertionError("Subscription end also caps the lease");
+        explicit.put("lease_expires_at", serverTime.toString());
+        if (!LizercoolApi.parseAccount(explicit, null, startedAt).revoked()) throw new AssertionError("Expired server lease");
+        explicit.put("lease_expires_at", "incomplete");
+        if (LizercoolApi.parseAccount(explicit, serverTime, startedAt).revoked()) {
+            throw new AssertionError("Malformed lease is an incomplete response");
+        }
 
         for (String bad : new String[]{"{}", "{\"subscription_status\":\"active\"}",
                 "{\"subscription_status\":\"active\",\"expires_at\":\"2099-01-01T01:00:00\",\"subscription_url\":\"https://sub.lizercoolvpn.space/sub/test\"}"}) {
-            var account = LizercoolApi.parseAccount(new JSONObject(bad));
-            if (!"unknown".equals(account.status()) || account.blocked())
+            var account = LizercoolApi.parseAccount(new JSONObject(bad), serverTime, startedAt);
+            if (!"unknown".equals(account.status()) || account.revoked())
                 throw new AssertionError("Incomplete accounts cannot revoke access");
         }
-        var blocked = LizercoolApi.parseAccount(new JSONObject().put("blocked_reason", "Fixture"));
+        var blocked = LizercoolApi.parseAccount(new JSONObject().put("blocked_reason", "Fixture"), null, startedAt);
         if (!blocked.blocked()) throw new AssertionError("Confirmed suspension must be retained");
         for (String status : new String[]{"expired", "inactive", "limited", "pending"}) {
-            var account = LizercoolApi.parseAccount(new JSONObject().put("subscription_status", status));
+            var account = LizercoolApi.parseAccount(new JSONObject().put("subscription_status", status), null, startedAt);
             if (!status.equals(account.status()) || account.active()) throw new AssertionError("Confirmed status lost");
         }
-        var verified = LizercoolApi.parseAccount(active);
-        var present = new Xray.Server("Test", "raw", new JSONObject(), "current");
-        if (!new SubscriptionCheck.Result(verified, null, false, "Offline").revokedReason("current").isEmpty()
-                || !new SubscriptionCheck.Result(verified, List.of(present), false, "").revokedReason("current").isEmpty()
-                || new SubscriptionCheck.Result(verified, List.of(present), false, "").revokedReason("removed").isEmpty()
+        var present = new Xray.Server("Test", "raw", new JSONObject(), "current", "");
+        var incomplete = new SubscriptionCheck.Result(verified, null, false, "Offline");
+        var unavailable = new SubscriptionCheck.Result(null, null, false, "Offline");
+        var complete = new SubscriptionCheck.Result(verified, List.of(present), false, "");
+        if (!incomplete.revokedReason("current").isEmpty() || !unavailable.revokedReason("current").isEmpty()
+                || incomplete.confirmedLease("current", startedAt) != null || unavailable.confirmedLease("current", startedAt) != null
+                || incomplete.hasConfirmedAccount(startedAt) || unavailable.hasConfirmedAccount(startedAt)
+                || !complete.revokedReason("current").isEmpty() || complete.confirmedLease("current", startedAt) != verified.lease()
+                || complete.confirmedLease("current", deadline) != null || complete.revokedReason("removed").isEmpty()
                 || new SubscriptionCheck.Result(blocked, List.of(), false, "").revokedReason("current").isEmpty()
                 || new SubscriptionCheck.Result(null, null, true, "").revokedReason("current").isEmpty()) {
-            throw new AssertionError("Only confirmed subscription and server revocations should stop the active session");
+            throw new AssertionError("Incomplete data must preserve, and never renew, the prior authorization");
         }
     }
 

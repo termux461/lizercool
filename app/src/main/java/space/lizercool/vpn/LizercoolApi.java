@@ -4,6 +4,7 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.Build;
+import android.os.SystemClock;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -31,16 +32,18 @@ final class LizercoolApi {
     private final String userAgent;
     private final BooleanSupplier requirePhysicalNetwork;
 
-    record Account(String status, String subscriptionUrl, boolean blocked, Instant expiresAt) {
-        boolean active() {
-            return !blocked && "active".equals(status) && !subscriptionUrl.isEmpty()
-                && expiresAt != null && expiresAt.isAfter(Instant.now());
+    record Account(String status, String subscriptionUrl, boolean blocked, AccessLease lease) {
+        boolean active() { return lease != null && activeAt(SystemClock.elapsedRealtime()); }
+        boolean activeAt(long now) {
+            return !blocked && "active".equals(status) && !subscriptionUrl.isEmpty() && lease != null && lease.validAt(now);
         }
+        boolean revoked() { return blocked || (!"unknown".equals(status) && !"active".equals(status)); }
 
         String description() {
             if (blocked) return "Доступ приостановлен";
             return switch (status) {
-                case "active" -> active() ? "Подписка активна" : "Серверы пока недоступны";
+                case "active" -> active() ? "Подписка активна" : "Нужно обновить подтверждение подписки";
+                case "lease_expired" -> "Срок подтверждения подписки истёк";
                 case "pending" -> "Подписка ожидает оплаты";
                 case "expired" -> "Подписка закончилась";
                 case "limited" -> "Лимит трафика исчерпан";
@@ -123,21 +126,30 @@ final class LizercoolApi {
     }
 
     Account me(String cookie) throws Exception {
-        JSONObject profile;
+        long startedAt = SystemClock.elapsedRealtime();
+        HttpURLConnection connection = request(new URL(ORIGIN + "/api/me"), cookie, null);
         try {
-            profile = new JSONObject(read(request(new URL(ORIGIN + "/api/me"), cookie, null), false));
+            connection.setUseCaches(false);
+            connection.setRequestProperty("Cache-Control", "no-cache, no-store");
+            checkStatus(connection.getResponseCode());
+            String age = connection.getHeaderField("Age");
+            if (age != null && !"0".equals(age.trim())) throw new IOException("Cached account response");
+            long date = connection.getHeaderFieldDate("Date", -1);
+            JSONObject profile = new JSONObject(read(connection, false));
+            return parseAccount(profile, date < 0 ? null : Instant.ofEpochMilli(date), startedAt);
         } catch (Failure error) {
             if (error.code == 401) throw new SessionExpired();
             throw error;
+        } finally {
+            connection.disconnect();
         }
-        return parseAccount(profile);
     }
 
     static boolean validSessionCookie(String cookie) {
         return cookie.matches("session=[A-Za-z0-9._~+/=-]{1,512}");
     }
 
-    static Account parseAccount(JSONObject profile) {
+    static Account parseAccount(JSONObject profile, Instant httpDate, long startedAt) {
         String status = clean(profile, "subscription_status");
         if (!clean(profile, "blocked_reason").isEmpty()) return new Account(status, "", true, null);
         if ("expired".equals(status) || "inactive".equals(status) || "limited".equals(status) || "pending".equals(status)) {
@@ -146,8 +158,18 @@ final class LizercoolApi {
         if ("active".equals(status)) {
             try {
                 Instant expiresAt = OffsetDateTime.parse(clean(profile, "expires_at")).toInstant();
+                Instant serverTime = profile.has("server_time")
+                    ? OffsetDateTime.parse(clean(profile, "server_time")).toInstant() : httpDate;
+                Instant leaseExpiry = profile.has("lease_expires_at")
+                    ? OffsetDateTime.parse(clean(profile, "lease_expires_at")).toInstant() : null;
+                if (serverTime == null) return new Account("unknown", "", false, null);
+                if (!expiresAt.isAfter(serverTime)) return new Account("expired", "", false, null);
+                if (leaseExpiry != null && !leaseExpiry.isAfter(serverTime)) {
+                    return new Account("lease_expired", "", false, null);
+                }
                 URL link = trustedSubscription(clean(profile, "subscription_url"));
-                return new Account(status, link.toExternalForm(), false, expiresAt);
+                return new Account(status, link.toExternalForm(), false,
+                    AccessLease.fromServer(startedAt, serverTime, expiresAt, leaseExpiry));
             } catch (DateTimeParseException | IOException ignored) {
                 // Incomplete data must not revoke a previously authenticated subscription.
             }

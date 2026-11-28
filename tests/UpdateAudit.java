@@ -72,12 +72,23 @@ public final class UpdateAudit {
         release.put("assets", new JSONArray().put(asset("arm64-v8a", digest)));
         responses.put(API, new Response(200, release.toString().getBytes(StandardCharsets.UTF_8), null));
         require(selected.equals(GitHubUpdates.latest("0.1.9", true)), "public release metadata");
+        checkSchedule();
 
         responses.put(selected.url(), new Response(302, new byte[0], CDN));
         responses.put(CDN, new Response(200, BODY, null));
         ByteArrayOutputStream downloaded = new ByteArrayOutputStream();
-        GitHubUpdates.download(selected, downloaded);
+        var progress = new java.util.ArrayList<Long>();
+        GitHubUpdates.download(selected, downloaded, progress::add);
         require(Arrays.equals(BODY, downloaded.toByteArray()), "verified download");
+        require(progress.equals(java.util.List.of((long) BODY.length)), "progress reports transferred bytes");
+        byte[] larger = new byte[100_000];
+        String largerDigest = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(larger));
+        var big = new GitHubUpdates.Release(selected.version(), selected.url(), largerDigest, larger.length);
+        progress.clear();
+        GitHubUpdates.verifyDownload(new java.io.ByteArrayInputStream(larger),
+            java.io.OutputStream.nullOutputStream(), big, progress::add);
+        require(progress.size() > 1 && progress.get(progress.size() - 1) == larger.length
+            && progress.get(0) < progress.get(1), "progress arrives incrementally before verification");
         responses.put(CDN, new Response(200, Arrays.copyOf(BODY, BODY.length + 1), null));
         rejected(selected);
         responses.put(CDN, new Response(200, Arrays.copyOf(BODY, BODY.length - 1), null));
@@ -91,6 +102,31 @@ public final class UpdateAudit {
         System.out.println("GitHub update audit passed for versioning, ABI, trusted downloads and SHA-256.");
     }
 
+    private static void checkSchedule() throws Exception {
+        var schedule = new UpdateSchedule();
+        long now = 1_000_000;
+        long elapsed = 100_000;
+        require(schedule.canCheck(false, -1, now, elapsed), "initial check");
+        responses.put(API, new Response(503, new byte[0], null));
+        try {
+            GitHubUpdates.latest("0.1.9", true);
+            throw new AssertionError("Network failure must not be counted as a successful check");
+        } catch (IOException expected) {
+            schedule.failed(elapsed);
+        }
+        require(!schedule.canCheck(false, -1, now, elapsed + 29_999), "failed request backs off");
+        require(schedule.canCheck(false, -1, now, elapsed + 30_000), "retry well before 24 hours");
+        require(schedule.canCheck(true, -1, now, elapsed), "manual bypasses backoff");
+        schedule.failed(elapsed + 30_000);
+        require(schedule.retryDelay(elapsed + 30_000) == 60_000, "backoff increases");
+        responses.put(API, new Response(404, new byte[0], null));
+        require(GitHubUpdates.latest("0.1.9", true) == null, "successful check with no update");
+        schedule.succeeded();
+        require(!schedule.canCheck(false, now, now + 60_000, elapsed + 60_000), "success sets cooldown");
+        require(schedule.canCheck(true, now, now + 60_000, elapsed + 60_000), "manual bypasses cooldown");
+        require(schedule.canCheck(false, now, now + 86_400_000, elapsed + 86_400_000), "cooldown expires");
+    }
+
     private static JSONObject asset(String abi, String digest) {
         String name = "lizercool-0.1.15-" + abi + ".apk";
         return new JSONObject().put("name", name).put("digest", "sha256:" + digest).put("state", "uploaded")
@@ -99,7 +135,7 @@ public final class UpdateAudit {
 
     private static void rejected(GitHubUpdates.Release release) throws IOException {
         try {
-            GitHubUpdates.download(release, new ByteArrayOutputStream());
+            GitHubUpdates.download(release, new ByteArrayOutputStream(), null);
         } catch (IOException expected) {
             return;
         }

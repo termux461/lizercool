@@ -1,0 +1,4 @@
+<resources>
+    <string name="server_selected_status">Выбран · %1$s</string>
+    <string name="server_latency">Доступен · %1$d мс</string>
+</resources>

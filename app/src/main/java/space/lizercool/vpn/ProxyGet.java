@@ -42,16 +42,21 @@ final class ProxyGet {
 
     static final class Cancellation {
         private final Set<Socket> sockets = new HashSet<>();
+        private final java.util.function.BooleanSupplier permitted;
         private boolean cancelled;
 
+        Cancellation() { this(() -> true); }
+
+        Cancellation(java.util.function.BooleanSupplier permitted) { this.permitted = permitted; }
+
         synchronized void add(Socket socket) throws IOException {
-            if (cancelled) throw new IOException("Proxy GET cancelled");
+            if (cancelled()) throw new IOException("Proxy GET cancelled");
             sockets.add(socket);
         }
 
         synchronized void remove(Socket socket) { sockets.remove(socket); }
 
-        synchronized boolean cancelled() { return cancelled; }
+        synchronized boolean cancelled() { return cancelled || !permitted.getAsBoolean(); }
 
         synchronized void cancel() {
             cancelled = true;

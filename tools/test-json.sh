@@ -21,13 +21,13 @@ cp="$test_json:$work/libxray.jar"
 javac --release 17 -encoding UTF-8 -cp "$cp" -d "$work" "$src/RoutePolicy.java" "$src/Xray.java" "$android_dir/tests/SubscriptionAudit.java"
 java -cp "$work:$cp" space.lizercool.vpn.SubscriptionAudit "$@"
 javac --release 17 -encoding UTF-8 -cp "$test_json" -d "$work" \
-  "$src/GitHubUpdates.java" "$android_dir/tests/UpdateAudit.java"
+  "$src/GitHubUpdates.java" "$src/UpdateSchedule.java" "$android_dir/tests/UpdateAudit.java"
 java -cp "$work:$test_json" space.lizercool.vpn.UpdateAudit
 
 sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 if [[ -n "$sdk" ]]; then
   platform="$sdk/platforms/android-35/android.jar"
   javac --release 17 -encoding UTF-8 -cp "$work:$cp:$platform" -d "$work" \
-    "$src/LizercoolApi.java" "$src/SessionStore.java" "$src/SubscriptionCheck.java" "$android_dir/tests/ApiAudit.java"
+    "$src/AccessLease.java" "$src/LizercoolApi.java" "$src/ProxyGet.java" "$src/SessionStore.java" "$src/SubscriptionCheck.java" "$android_dir/tests/ApiAudit.java"
   java -cp "$work:$cp:$platform" space.lizercool.vpn.ApiAudit
 fi

@@ -24,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.function.LongConsumer;
 
 /** Exposes one verified APK by a temporary read grant to the Android installer. */
 public final class UpdateApk extends ContentProvider {
@@ -37,6 +38,7 @@ public final class UpdateApk extends ContentProvider {
     static Intent installer(Context context) {
         Intent intent = new Intent(Intent.ACTION_INSTALL_PACKAGE)
             .setDataAndType(uri(context), MIME)
+            .putExtra(Intent.EXTRA_RETURN_RESULT, true)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         var installers = context.getPackageManager().queryIntentActivities(intent,
             PackageManager.MATCH_DEFAULT_ONLY | PackageManager.MATCH_SYSTEM_ONLY);
@@ -45,12 +47,12 @@ public final class UpdateApk extends ContentProvider {
         return intent.setComponent(new ComponentName(target.packageName, target.name));
     }
 
-    static void download(Context context, GitHubUpdates.Release release) throws IOException {
+    static void download(Context context, GitHubUpdates.Release release, LongConsumer progress) throws IOException {
         File cache = context.getCacheDir();
         File partial = new File(cache, "lizercool-update-part.apk");
         try {
             try (var output = Files.newOutputStream(partial.toPath())) {
-                GitHubUpdates.download(release, output);
+                GitHubUpdates.download(release, output, progress);
             }
             verify(context, release, partial);
             Files.move(partial.toPath(), new File(cache, APK).toPath(),

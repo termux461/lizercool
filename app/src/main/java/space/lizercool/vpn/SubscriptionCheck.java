@@ -19,12 +19,22 @@ final class SubscriptionCheck {
     record Result(LizercoolApi.Account account, List<Xray.Server> servers, boolean sessionExpired, String notice) {
         String revokedReason(String fingerprint) {
             if (sessionExpired) return "Сессия истекла";
-            if (account == null || (!account.blocked() && "unknown".equals(account.status()))) return "";
-            if (!account.active()) return account.description();
+            if (account == null) return "";
+            if (account.revoked()) return account.description();
             if (fingerprint != null && servers != null && servers.stream().noneMatch(server -> server.fingerprint().equals(fingerprint))) {
                 return notice.isEmpty() ? "Активный сервер больше недоступен в подписке" : notice;
             }
             return "";
+        }
+
+        AccessLease confirmedLease(String fingerprint, long now) {
+            if (sessionExpired || account == null || !account.activeAt(now) || servers == null
+                    || servers.stream().noneMatch(server -> server.fingerprint().equals(fingerprint))) return null;
+            return account.lease();
+        }
+
+        boolean hasConfirmedAccount(long now) {
+            return !sessionExpired && account != null && (account.revoked() || (servers != null && account.activeAt(now)));
         }
     }
 
@@ -45,8 +55,9 @@ final class SubscriptionCheck {
         pending.put(lookup, callbacks);
         io.execute(() -> {
             Result result = fetch(api, session, retainFingerprint);
-            if (result.sessionExpired) store.clearSession(session);
-            complete(lookup, result);
+            if (result.sessionExpired) store.recognizeRevokedSession(session);
+            try { complete(lookup, result); }
+            finally { if (result.sessionExpired) store.clearSession(session); }
         });
     }
 
@@ -59,10 +70,8 @@ final class SubscriptionCheck {
     private static Result fetch(LizercoolApi api, String session, String retainFingerprint) {
         try {
             var account = api.me(session);
-            if (!account.active()) {
-                boolean unknown = !account.blocked() && "unknown".equals(account.status());
-                return new Result(account, unknown ? null : Collections.emptyList(), false, unknown ? account.description() : "");
-            }
+            if (!account.active()) return new Result(account, account.revoked() ? Collections.emptyList() : null,
+                false, account.revoked() ? "" : account.description());
             try {
                 var servers = Xray.parseServers(api.subscription(account), retainFingerprint);
                 return new Result(account, servers, false, "");

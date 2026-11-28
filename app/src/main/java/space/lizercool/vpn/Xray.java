@@ -22,11 +22,30 @@ import libXray.LibXray;
 
 final class Xray {
     static final String TUN_DNS = "10.77.0.2";
-    static final String VPN_DNS = "https://1.1.1.1/dns-query";
+    static final String TUN_DNS6 = "fd77::2";
+    private static final String RESOLVER = "1.1.1.1";
+    static final String VPN_DNS = "https://" + RESOLVER + "/dns-query";
     static final String PROBE_HOST = "cp.cloudflare.com";
     static final String PROBE_URL = "https://" + PROBE_HOST + "/generate_204";
 
-    record Server(String name, String transport, JSONObject outbound, String fingerprint) {}
+    record Server(String name, String transport, JSONObject outbound, String fingerprint, String countryCode) {
+        String country() {
+            return countryCode.isEmpty() ? "" : new Locale("", countryCode).getDisplayCountry(new Locale("ru"));
+        }
+    }
+
+    static int fastestReachable(List<Server> servers, java.util.Map<String, Integer> delays, int selected) {
+        int best = -1;
+        int fastest = Integer.MAX_VALUE;
+        for (int i = 0; i < servers.size(); i++) {
+            Integer delay = delays.get(servers.get(i).fingerprint());
+            if (delay != null && delay > 0 && (delay < fastest || delay == fastest && i == selected)) {
+                best = i;
+                fastest = delay;
+            }
+        }
+        return best;
+    }
 
     interface PeerLookup { InetAddress[] resolve(String host) throws UnknownHostException; }
 
@@ -80,6 +99,7 @@ final class Xray {
     private static List<Server> parseDocuments(JSONArray documents, String retainFingerprint) throws JSONException, IOException {
         List<Server> servers = new ArrayList<>();
         var configurations = new HashSet<String>();
+        boolean incomplete = false;
         for (int index = 0; index < documents.length(); index++) {
             JSONObject document = documents.getJSONObject(index);
             JSONArray outbounds = document.getJSONArray("outbounds");
@@ -90,15 +110,32 @@ final class Xray {
                 boolean full = servers.size() == 128;
                 if (full && (retainFingerprint.isEmpty() || configurations.contains(retainFingerprint))) continue;
                 Server server = readOutbound(outbound, remarks, servers.size() + 1);
-                if (server == null || (full && !retainFingerprint.equals(server.fingerprint()))) continue;
+                if (server == null) {
+                    if (!retainFingerprint.isEmpty() && incompleteVless(outbound)) incomplete = true;
+                    continue;
+                }
+                if (full && !retainFingerprint.equals(server.fingerprint())) continue;
                 if (configurations.add(server.fingerprint())) {
                     if (full) servers.set(127, server);
                     else servers.add(server);
                 }
             }
         }
+        if (incomplete && !configurations.contains(retainFingerprint)) {
+            throw new SubscriptionFormat("Remnawave вернул неполные данные серверов.");
+        }
         if (servers.isEmpty()) throw noServers();
         return Collections.unmodifiableList(servers);
+    }
+
+    private static boolean incompleteVless(JSONObject outbound) {
+        if (!"vless".equalsIgnoreCase(outbound.optString("protocol"))) return false;
+        JSONObject stream = outbound.optJSONObject("streamSettings");
+        JSONObject settings = outbound.optJSONObject("settings");
+        if (stream == null || settings == null) return true;
+        String security = jsonString(stream, "security");
+        return security.isEmpty() || ("reality".equalsIgnoreCase(security)
+            && (!validReality(stream.optJSONObject("realitySettings")) || !hasEndpoint(settings)));
     }
 
     private static Server readOutbound(JSONObject outbound, String remarks, int number) throws JSONException {
@@ -123,7 +160,23 @@ final class Xray {
         if (title.isEmpty()) title = tag;
         else if (!tag.isEmpty() && !title.equals(tag) && !tag.equals("proxy")) title = cleanName(title + " · " + tag);
         if (title.isEmpty()) title = "Сервер " + number;
-        return new Server(title, method.equals("splithttp") ? "xhttp" : method, local, fingerprint(local));
+        String country = countryCode(title);
+        if (!country.isEmpty()) {
+            title = FLAG.matcher(title).replaceAll("").trim();
+            if (title.isEmpty()) title = "Сервер " + number;
+        }
+        return new Server(title, method.equals("splithttp") ? "xhttp" : method, local, fingerprint(local), country);
+    }
+
+    private static final java.util.regex.Pattern FLAG = java.util.regex.Pattern.compile("[\\x{1F1E6}-\\x{1F1FF}]{2}");
+
+    private static String countryCode(String title) {
+        var flag = FLAG.matcher(title);
+        if (!flag.find()) return "";
+        int first = flag.group().codePointAt(0) - 0x1F1E6;
+        int second = flag.group().codePointAt(2) - 0x1F1E6;
+        String code = new String(new char[]{(char) ('A' + first), (char) ('A' + second)});
+        return Arrays.asList(Locale.getISOCountries()).contains(code) ? code : "";
     }
 
     private static String transportMethod(JSONObject stream) {
@@ -330,7 +383,7 @@ final class Xray {
         JSONArray inbounds = new JSONArray().put(tun).put(probeInbound(probePort,
             new JSONArray().put(new JSONObject().put("user", probeUser(0)).put("pass", password))));
         JSONArray outbounds = new JSONArray().put(server.outbound()).put(new JSONObject().put("tag", "direct")
-            .put("protocol", "freedom")).put(new JSONObject().put("tag", "dns-out").put("protocol", "dns"))
+            .put("protocol", "freedom")).put(dnsOutbound())
             .put(new JSONObject().put("tag", "blocked").put("protocol", "blackhole"));
         JSONArray routes = new JSONArray().put(new JSONObject().put("type", "field").put("port", "53")
             .put("inboundTag", new JSONArray().put("tun")).put("outboundTag", "dns-out"))
@@ -346,6 +399,28 @@ final class Xray {
             .put("routing", new JSONObject().put("domainStrategy", "AsIs").put("rules", routes))
             .put("dns", new JSONObject().put("tag", "dns-query").put("hosts", server.hosts())
                 .put("servers", new JSONArray().put(VPN_DNS)))
+            .put("log", new JSONObject().put("loglevel", "none").put("access", "none").put("error", "none"));
+    }
+
+    private static JSONObject dnsOutbound() throws JSONException {
+        // A/AAAA use DoH via the internal DNS client. Other types go to the same resolver over TCP inside VLESS.
+        var rules = new JSONArray().put(new JSONObject().put("qType", "1,28").put("action", "hijack"))
+            .put(new JSONObject().put("action", "direct"));
+        return new JSONObject().put("tag", "dns-out").put("protocol", "dns")
+            .put("settings", new JSONObject().put("rewriteNetwork", "tcp").put("rewriteAddress", RESOLVER)
+                .put("rewritePort", 53).put("rules", rules))
+            .put("streamSettings", new JSONObject().put("sockopt", new JSONObject().put("dialerProxy", "vpn")));
+    }
+
+    static JSONObject preflightConfig(ResolvedServer server, int port, String password) throws JSONException {
+        // The system TUN stays installed but unread during the health probe.
+        var inbounds = new JSONArray().put(probeInbound(port,
+            new JSONArray().put(new JSONObject().put("user", probeUser(0)).put("pass", password))));
+        var outbounds = new JSONArray().put(new JSONObject().put("tag", "blocked").put("protocol", "blackhole"))
+            .put(server.outbound());
+        return new JSONObject().put("inbounds", inbounds).put("outbounds", outbounds)
+            .put("routing", new JSONObject().put("rules", new JSONArray().put(probeRoute(probeUser(0), PROBE_HOST, 443, "vpn"))))
+            .put("dns", new JSONObject().put("hosts", server.hosts()))
             .put("log", new JSONObject().put("loglevel", "none").put("access", "none").put("error", "none"));
     }
 

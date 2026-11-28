@@ -1,6 +1,8 @@
 package space.lizercool.vpn;
 
 import java.net.IDN;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -22,82 +24,130 @@ final class RoutePolicy {
         Action(String label, String tag) { this.label = label; this.tag = tag; }
     }
 
-    record Rule(boolean zone, String value, Action action, boolean enabled) {
+    enum Kind {
+        DOMAIN("Домен", "example.org"), ZONE("Доменная зона", ".рф"),
+        IP("IP или подсеть", "192.0.2.10 или 2001:db8::/32"), LAN("Локальные сети", "");
+        final String label;
+        final String example;
+        Kind(String label, String example) { this.label = label; this.example = example; }
+    }
+
+    private static final List<String> LOCAL_NETWORKS = Arrays.asList("10.0.0.0/8", "172.16.0.0/12",
+        "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10");
+
+    record Rule(Kind kind, String value, Action action, boolean enabled) {
         Rule {
-            value = normalizeRule(zone, value);
+            value = switch (kind) {
+                case DOMAIN, ZONE -> domain(kind, value);
+                case IP -> address(value);
+                case LAN -> "";
+            };
         }
-        String display() { return zone ? "." + IDN.toUnicode(value) : IDN.toUnicode(value); }
+        String display() {
+            return switch (kind) {
+                case DOMAIN -> IDN.toUnicode(value);
+                case ZONE -> "." + IDN.toUnicode(value);
+                case IP -> value;
+                case LAN -> kind.label;
+            };
+        }
+        private int specificity() {
+            if (kind != Kind.IP) return value.length();
+            int slash = value.indexOf('/');
+            return slash >= 0 ? Integer.parseInt(value.substring(slash + 1)) : value.contains(":") ? 128 : 32;
+        }
     }
 
     final List<Rule> rules;
     final Action fallback;
     final boolean killSwitch;
-    final boolean lanDirect;
 
-    RoutePolicy(List<Rule> rules, Action fallback, boolean killSwitch, boolean lanDirect) {
+    RoutePolicy(List<Rule> rules, Action fallback, boolean killSwitch) {
         this.rules = Collections.unmodifiableList(new ArrayList<>(rules));
         this.fallback = fallback;
         this.killSwitch = killSwitch;
-        this.lanDirect = lanDirect;
         var unique = new HashSet<String>();
         for (Rule rule : rules) {
-            if (!unique.add(rule.zone + ":" + rule.value)) throw new IllegalArgumentException("Такое правило уже есть.");
+            if (!unique.add(rule.kind + ":" + rule.value)) throw new IllegalArgumentException("Такое правило уже есть.");
         }
     }
 
     static RoutePolicy defaults() {
-        return new RoutePolicy(Arrays.asList(new Rule(true, ".ru", Action.DIRECT, true),
-            new Rule(true, ".com", Action.VPN, true)), Action.VPN, true, false);
+        return new RoutePolicy(Arrays.asList(new Rule(Kind.ZONE, ".ru", Action.DIRECT, true),
+            new Rule(Kind.ZONE, ".su", Action.DIRECT, true), new Rule(Kind.ZONE, ".рф", Action.DIRECT, true),
+            new Rule(Kind.LAN, "", Action.DIRECT, true)), Action.VPN, true);
     }
 
-    static String normalizeRule(boolean zone, String input) {
-        String value = input.trim();
-        if (zone && value.startsWith(".")) value = value.substring(1);
-        value = domain(value);
-        if (!zone && !value.contains(".")) throw new IllegalArgumentException("Введите полный домен, например example.com.");
-        return value;
-    }
-
-    private static String domain(String input) {
+    private static String domain(Kind kind, String input) {
         String value = input.trim().replace('。', '.').replace('．', '.').replace('｡', '.');
+        if (kind == Kind.ZONE && value.startsWith(".")) value = value.substring(1);
         if (value.endsWith(".")) value = value.substring(0, value.length() - 1);
-        if (value.isEmpty() || value.startsWith(".") || value.matches("[0-9.]+")) {
-            throw new IllegalArgumentException("Введите домен, например example.com.");
+        if (!value.isEmpty() && !value.startsWith(".") && !value.matches("[0-9.]+")) {
+            try {
+                value = IDN.toASCII(value, IDN.USE_STD3_ASCII_RULES).toLowerCase(Locale.ROOT);
+                if (value.length() <= 253 && !value.matches("[0-9.]+") && (kind == Kind.ZONE || value.contains("."))) return value;
+            } catch (IllegalArgumentException ignored) { }
         }
-        try {
-            value = IDN.toASCII(value, IDN.USE_STD3_ASCII_RULES).toLowerCase(Locale.ROOT);
-            if (value.length() <= 253) return value;
-        } catch (IllegalArgumentException ignored) {}
-        throw new IllegalArgumentException("Введите корректный домен, например example.com.");
+        throw new IllegalArgumentException("Введите корректное значение, например " + kind.example + ".");
     }
 
-    private List<Rule> ordered() {
-        return rules.stream().filter(Rule::enabled).sorted(Comparator
-            .comparing(Rule::zone).thenComparing(Comparator.comparingInt((Rule r) -> r.value.length()).reversed()))
-            .collect(Collectors.toList());
+    private static String address(String input) {
+        String[] parts = input.trim().split("/", -1);
+        try {
+            if (parts.length > 2) throw new IllegalArgumentException();
+            String host = parts[0];
+            byte[] bytes;
+            if (host.contains(":") && host.matches("[0-9a-fA-F:.]+")) {
+                bytes = InetAddress.getByName(host).getAddress();
+                if (bytes.length != 16) throw new IllegalArgumentException();
+            } else {
+                String[] octets = host.split("\\.", -1);
+                if (octets.length != 4) throw new IllegalArgumentException();
+                bytes = new byte[4];
+                for (int i = 0; i < octets.length; i++) {
+                    if (!octets[i].matches("0|[1-9][0-9]{0,2}")) throw new IllegalArgumentException();
+                    int octet = Integer.parseInt(octets[i]);
+                    if (octet > 255) throw new IllegalArgumentException();
+                    bytes[i] = (byte) octet;
+                }
+            }
+            int width = bytes.length * 8;
+            int prefix = width;
+            if (parts.length == 2) {
+                if (!parts[1].matches("[0-9]{1,3}")) throw new IllegalArgumentException();
+                prefix = Integer.parseInt(parts[1]);
+                if (prefix > width) throw new IllegalArgumentException();
+            }
+            for (int bit = prefix; bit < width; bit++) bytes[bit / 8] &= (byte) ~(128 >>> (bit % 8));
+            String normalized = InetAddress.getByAddress(bytes).getHostAddress();
+            return prefix == width ? normalized : normalized + "/" + prefix;
+        } catch (IllegalArgumentException | UnknownHostException invalid) {
+            throw new IllegalArgumentException("Введите корректный IPv4, IPv6 или подсеть.");
+        }
     }
 
     JSONArray xrayRules() throws JSONException {
         JSONArray rows = new JSONArray();
-        for (Rule rule : ordered()) {
-            rows.put(new JSONObject().put("type", "field")
-                .put("domain", new JSONArray().put((rule.zone ? "domain:" : "full:") + rule.value))
-                .put("outboundTag", rule.action.tag));
-        }
-        if (lanDirect) {
-            var networks = new JSONArray().put("10.0.0.0/8").put("172.16.0.0/12").put("192.168.0.0/16")
-                .put("169.254.0.0/16").put("fc00::/7").put("fe80::/10");
-            rows.put(new JSONObject().put("type", "field").put("ip", networks).put("outboundTag", Action.DIRECT.tag));
+        var ordered = rules.stream().filter(Rule::enabled).sorted(Comparator.comparing(Rule::kind)
+            .thenComparing(Comparator.comparingInt(Rule::specificity).reversed())).collect(Collectors.toList());
+        for (Rule rule : ordered) {
+            JSONObject row = new JSONObject().put("type", "field").put("outboundTag", rule.action.tag);
+            switch (rule.kind) {
+                case DOMAIN -> row.put("domain", new JSONArray().put("full:" + rule.value));
+                case ZONE -> row.put("domain", new JSONArray().put("domain:" + rule.value));
+                case IP -> row.put("ip", new JSONArray().put(rule.value));
+                case LAN -> row.put("ip", new JSONArray(LOCAL_NETWORKS));
+            }
+            rows.put(row);
         }
         return rows.put(new JSONObject().put("type", "field").put("network", "tcp,udp").put("outboundTag", fallback.tag));
     }
 
     JSONObject toJson() throws JSONException {
         JSONArray data = new JSONArray();
-        for (Rule rule : rules) data.put(new JSONObject().put("zone", rule.zone).put("value", rule.value)
+        for (Rule rule : rules) data.put(new JSONObject().put("kind", rule.kind.name()).put("value", rule.value)
             .put("action", rule.action.name()).put("enabled", rule.enabled));
-        return new JSONObject().put("rules", data).put("fallback", fallback.name())
-            .put("killSwitch", killSwitch).put("lanDirect", lanDirect);
+        return new JSONObject().put("rules", data).put("fallback", fallback.name()).put("killSwitch", killSwitch);
     }
 
     static RoutePolicy fromJson(JSONObject json) throws JSONException {
@@ -105,10 +155,14 @@ final class RoutePolicy {
         JSONArray data = json.getJSONArray("rules");
         for (int i = 0; i < data.length(); i++) {
             JSONObject rule = data.getJSONObject(i);
-            rules.add(new Rule(rule.getBoolean("zone"), rule.getString("value"),
-                Action.valueOf(rule.getString("action")), rule.optBoolean("enabled", true)));
+            Kind kind = rule.has("kind") ? Kind.valueOf(rule.getString("kind"))
+                : rule.getBoolean("zone") ? Kind.ZONE : Kind.DOMAIN;
+            rules.add(new Rule(kind, rule.getString("value"), Action.valueOf(rule.getString("action")),
+                rule.optBoolean("enabled", true)));
         }
-        return new RoutePolicy(rules, Action.valueOf(json.getString("fallback")), json.optBoolean("killSwitch", true),
-            json.optBoolean("lanDirect", false));
+        if (json.optBoolean("lanDirect", false) && rules.stream().noneMatch(rule -> rule.kind == Kind.LAN)) {
+            rules.add(new Rule(Kind.LAN, "", Action.DIRECT, true));
+        }
+        return new RoutePolicy(rules, Action.valueOf(json.getString("fallback")), json.optBoolean("killSwitch", true));
     }
 }
