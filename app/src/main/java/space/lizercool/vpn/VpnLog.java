@@ -1,0 +1,47 @@
+package space.lizercool.vpn;
+
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+final class VpnLog {
+    enum Event {
+        STARTING("Подключение VPN"), CONNECTED("Сервер VPN ответил"),
+        PROTECTING("Android применяет маршруты блокировки"),
+        WAITING("Ожидание доступной сети"), BLOCKED("Kill Switch блокирует трафик"),
+        FAILED("Ошибка подключения"), STOPPED("Туннель отключён"),
+        RETRY("Сбой туннеля · запланирован повтор"),
+        PING_OK("GET через прокси выполнен"),
+        PING_FAILED("GET через прокси не удался"),
+        PING_ALL("Проверка списка серверов завершена"),
+        WORKER_FAILED("Внутренняя ошибка VPN"),
+        PROTECTION_FAILED("Android не подтвердил блокировку трафика"),
+        PROTECTION_STORAGE_FAILED("Не удалось сохранить состояние защиты"),
+        PROTECTION_STOP_STORAGE_FAILED("VPN отключён · не удалось сохранить сброс Kill Switch"),
+        EXPIRY_ALARM_FAILED("Не удалось настроить системный таймер подписки"),
+        CELLULAR_REQUEST_FAILED("Android отклонил запрос резервной мобильной сети");
+
+        final String label;
+        Event(String label) { this.label = label; }
+    }
+
+    private static final int MAX_ENTRIES = 80;
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT);
+    private static final ArrayDeque<Entry> entries = new ArrayDeque<>();
+
+    record Entry(Instant timestamp, Event event) {
+        String time() { return TIME.format(timestamp.atZone(ZoneId.systemDefault())); }
+    }
+
+    static synchronized void add(Event event) {
+        if (entries.size() == MAX_ENTRIES) entries.removeLast();
+        entries.addFirst(new Entry(Instant.now(), event));
+    }
+
+    static synchronized List<Entry> snapshot() { return new ArrayList<>(entries); }
+    static synchronized void clear() { entries.clear(); }
+}

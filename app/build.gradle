@@ -1,0 +1,57 @@
+plugins {
+    id 'com.android.application'
+}
+
+def appVersion = new Properties()
+rootProject.file('version.properties').withInputStream { appVersion.load(it) }
+def xray = new Properties()
+rootProject.file('xray.properties').withInputStream { xray.load(it) }
+def xrayAar = file('libs/libXray.aar')
+def noticeDirectory = layout.buildDirectory.dir('generated/assets/thirdPartyNotices')
+def prepareThirdPartyNotices = tasks.register('prepareThirdPartyNotices', Sync) {
+    from(rootProject.file('THIRD_PARTY.md'))
+    from(rootProject.file('licenses')) { into 'licenses' }
+    into(noticeDirectory)
+}
+
+def verifyXray = tasks.register('verifyXray') {
+    doLast {
+        if (!xrayAar.isFile()) throw new GradleException('Run tools/fetch-xray.sh to obtain libXray.aar.')
+        def digest = java.security.MessageDigest.getInstance('SHA-256')
+        xrayAar.withInputStream { stream ->
+            byte[] buffer = new byte[65536]
+            for (int size = stream.read(buffer); size != -1; size = stream.read(buffer)) {
+                digest.update(buffer, 0, size)
+            }
+        }
+        if (digest.digest().encodeHex().toString() != xray.getProperty('aarSha256')) {
+            throw new GradleException('libXray.aar checksum mismatch. Run tools/fetch-xray.sh for the pinned release.')
+        }
+    }
+}
+tasks.configureEach { if (name == 'preBuild') dependsOn(verifyXray, prepareThirdPartyNotices) }
+
+android {
+    namespace 'space.lizercool.vpn'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'space.lizercool.vpn'
+        minSdk 26
+        targetSdk 35
+        versionCode appVersion.getProperty('versionCode').toInteger()
+        versionName appVersion.getProperty('versionName')
+        ndk { abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64' }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    sourceSets.main.assets.srcDir(noticeDirectory)
+}
+
+dependencies {
+    implementation files(xrayAar).builtBy(verifyXray)
+}

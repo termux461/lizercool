@@ -1,0 +1,84 @@
+name: Publish Android release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Exact versionName from version.properties'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository == 'termux461/lizercool'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare SDK and libXray
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]{0,8})([.](0|[1-9][0-9]{0,8})){2}$ ]]
+          [[ "$VERSION" == "$(awk -F= '$1 == "versionName" {print $2}' version.properties)" ]]
+          if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" || ! -x "$ANDROID_HOME/build-tools/35.0.0/aapt2" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0'
+          fi
+          ./tools/fetch-xray.sh
+          ./tools/fetch-xray.sh --verify
+      - name: Build and sign APKs
+        env:
+          VERSION: ${{ inputs.version }}
+          KEYSTORE_B64: ${{ secrets.LIZERCOOL_RELEASE_KEYSTORE_B64 }}
+          LIZERCOOL_RELEASE_KEY_ALIAS: ${{ secrets.LIZERCOOL_RELEASE_KEY_ALIAS }}
+          LIZERCOOL_RELEASE_STORE_PASSWORD: ${{ secrets.LIZERCOOL_RELEASE_STORE_PASSWORD }}
+          LIZERCOOL_RELEASE_KEY_PASSWORD: ${{ secrets.LIZERCOOL_RELEASE_KEY_PASSWORD }}
+        run: |
+          : "${KEYSTORE_B64:?Configure the release keystore in GitHub Actions Secrets}"
+          umask 077
+          signing_dir=$(mktemp -d "$RUNNER_TEMP/lizercool-signing.XXXXXX")
+          trap 'rm -rf -- "$signing_dir"' EXIT
+          export LIZERCOOL_RELEASE_KEYSTORE="$signing_dir/release.p12"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$LIZERCOOL_RELEASE_KEYSTORE"
+          unset KEYSTORE_B64
+          ./tools/build-release.sh
+          ./tools/build-release.sh --abi arm64-v8a
+          output=app/build/outputs/apk/release
+          mkdir -p "$RUNNER_TEMP/lizercool-release"
+          cp "$output/lizercool-release.apk" "$RUNNER_TEMP/lizercool-release/lizercool-$VERSION-universal.apk"
+          cp "$output/lizercool-release-arm64-v8a.apk" "$RUNNER_TEMP/lizercool-release/lizercool-$VERSION-arm64-v8a.apk"
+      - name: Publish signed APKs to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          tag="v$VERSION"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo 'The version tag already exists. Increase the version for a new release.' >&2
+            exit 1
+          else
+            [[ "$?" == 2 ]]
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Lizercool $VERSION" --generate-notes --latest \
+            "$RUNNER_TEMP/lizercool-release/lizercool-$VERSION-universal.apk" \
+            "$RUNNER_TEMP/lizercool-release/lizercool-$VERSION-arm64-v8a.apk"
