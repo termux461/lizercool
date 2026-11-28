@@ -1,0 +1,131 @@
+package space.lizercool.vpn;
+
+import java.util.Map;
+import java.util.List;
+import java.io.IOException;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Proxy;
+import java.time.OffsetDateTime;
+
+import android.content.SharedPreferences;
+
+import org.json.JSONObject;
+
+public final class ApiAudit {
+    public static void main(String[] args) throws Exception {
+        for (String header : new String[]{"x-hwid-max-devices-reached", "x-hwid-limit", "x-hwid-not-supported"}) {
+            expectDenied(200, Map.of(header, " TrUe "));
+            expectDenied(302, Map.of(header, "true"));
+        }
+        for (int status : new int[]{401, 403, 404, 410}) expectDenied(status, Map.of());
+        for (int status : new int[]{200, 302, 429, 503}) {
+            LizercoolApi.checkSubscriptionAccess(status, Map.of("x-hwid-limit", "false")::get);
+        }
+        checkAccountResponses();
+        checkSubscriptionOrigin();
+        checkProtectionCommitFailure();
+        if (!LizercoolApi.validSessionCookie("session=fixture.v1"))
+            throw new AssertionError("Session tokens may contain dots");
+        if (LizercoolApi.validSessionCookie("session=fixture.v1; other=fixture"))
+            throw new AssertionError("Unexpected cookie syntax");
+        System.out.println("Remnawave access control audit passed for HWID, HTTP status, incomplete accounts and URL checks.");
+    }
+
+    private static void checkProtectionCommitFailure() {
+        final class Disk {
+            boolean memory;
+            boolean durable;
+            boolean writable;
+            int attempts;
+        }
+        var disk = new Disk();
+        SharedPreferences.Editor editor = proxy(SharedPreferences.Editor.class, (self, method, args) -> switch (method.getName()) {
+            case "putBoolean" -> { disk.memory = (boolean) args[1]; yield self; }
+            case "commit" -> {
+                disk.attempts++;
+                if (disk.writable) disk.durable = disk.memory;
+                yield disk.writable;
+            }
+            default -> throw new AssertionError(method);
+        });
+        SharedPreferences prefs = proxy(SharedPreferences.class, (self, method, args) -> switch (method.getName()) {
+            case "getBoolean" -> disk.memory;
+            case "edit" -> editor;
+            default -> throw new AssertionError(method);
+        });
+        var store = new SessionStore(prefs);
+        if (store.protectAfterRestart(true) || !disk.memory || disk.durable || store.protectAfterRestart()) {
+            throw new AssertionError("A failed commit cannot confirm the restart marker");
+        }
+        if (store.protectAfterRestart(true) || disk.attempts != 2) {
+            throw new AssertionError("Retry the commit even when SharedPreferences already changed in memory");
+        }
+        disk.writable = true;
+        if (!store.protectAfterRestart(true) || !disk.durable || !store.protectAfterRestart()) {
+            throw new AssertionError("Only confirm the marker after the disk write succeeds");
+        }
+        disk.writable = false;
+        if (store.protectAfterRestart(false) || !store.protectAfterRestart()) {
+            throw new AssertionError("Keep the last saved protection value after a failed disable");
+        }
+        disk.writable = true;
+        if (!store.protectAfterRestart(false) || disk.durable || store.protectAfterRestart()) {
+            throw new AssertionError("A later successful manual stop clears the marker");
+        }
+    }
+
+    private static <T> T proxy(Class<T> type, InvocationHandler handler) {
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, handler));
+    }
+
+    private static void checkAccountResponses() throws Exception {
+        var active = new JSONObject().put("subscription_status", "active")
+            .put("expires_at", OffsetDateTime.now().plusDays(1).toString())
+            .put("subscription_url", "https://sub.lizercoolvpn.space/sub/example");
+        if (!LizercoolApi.parseAccount(active).active()) throw new AssertionError("Valid active account");
+
+        for (String bad : new String[]{"{}", "{\"subscription_status\":\"active\"}",
+                "{\"subscription_status\":\"active\",\"expires_at\":\"2099-01-01T01:00:00\",\"subscription_url\":\"https://sub.lizercoolvpn.space/sub/test\"}"}) {
+            var account = LizercoolApi.parseAccount(new JSONObject(bad));
+            if (!"unknown".equals(account.status()) || account.blocked())
+                throw new AssertionError("Incomplete accounts cannot revoke access");
+        }
+        var blocked = LizercoolApi.parseAccount(new JSONObject().put("blocked_reason", "Fixture"));
+        if (!blocked.blocked()) throw new AssertionError("Confirmed suspension must be retained");
+        for (String status : new String[]{"expired", "inactive", "limited", "pending"}) {
+            var account = LizercoolApi.parseAccount(new JSONObject().put("subscription_status", status));
+            if (!status.equals(account.status()) || account.active()) throw new AssertionError("Confirmed status lost");
+        }
+        var verified = LizercoolApi.parseAccount(active);
+        var present = new Xray.Server("Test", "raw", new JSONObject(), "current");
+        if (!new SubscriptionCheck.Result(verified, null, false, "Offline").revokedReason("current").isEmpty()
+                || !new SubscriptionCheck.Result(verified, List.of(present), false, "").revokedReason("current").isEmpty()
+                || new SubscriptionCheck.Result(verified, List.of(present), false, "").revokedReason("removed").isEmpty()
+                || new SubscriptionCheck.Result(blocked, List.of(), false, "").revokedReason("current").isEmpty()
+                || new SubscriptionCheck.Result(null, null, true, "").revokedReason("current").isEmpty()) {
+            throw new AssertionError("Only confirmed subscription and server revocations should stop the active session");
+        }
+    }
+
+    private static void checkSubscriptionOrigin() throws Exception {
+        LizercoolApi.trustedSubscription("https://lizercoolvpn.space/sub/test");
+        LizercoolApi.trustedSubscription("https://sub.lizercoolvpn.space/sub/test");
+        for (String bad : new String[]{"http://lizercoolvpn.space/sub/test", "https://lizercoolvpn.space.evil.test/sub/test",
+                "https://badlizercoolvpn.space/sub/test", "https://sub.lizercoolvpn.space:8443/sub/test",
+                "https://lizercoolvpn.space@evil.test/sub/test", "https://user@lizercoolvpn.space/sub/test"}) {
+            try {
+                LizercoolApi.trustedSubscription(bad);
+                throw new AssertionError("Untrusted subscription origin accepted");
+            } catch (IOException expected) { }
+        }
+    }
+
+    private static void expectDenied(int status, Map<String, String> headers) throws Exception {
+        try {
+            LizercoolApi.checkSubscriptionAccess(status, headers::get);
+            throw new AssertionError("Expected subscription denial");
+        } catch (LizercoolApi.SubscriptionDenied expected) {
+            if (expected.code != status) throw new AssertionError("Missing response status");
+        }
+    }
+}

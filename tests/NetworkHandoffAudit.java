@@ -1,0 +1,127 @@
+package space.lizercool.vpn;
+
+import java.util.List;
+import static space.lizercool.vpn.NetworkHandoff.Action.*;
+
+public final class NetworkHandoffAudit {
+    private static final NetworkHandoff.Path<String> WIFI = path("wifi", "192.168.1.1:53");
+    private static final NetworkHandoff.Path<String> CELL = path("cell", "192.0.2.1:53");
+    private static final NetworkHandoff.Path<String> NEW_CELL_DNS = path("cell", "192.0.2.2:53");
+
+    public static void main(String[] args) {
+        handoffAndReturn();
+        waitAndRecover();
+        backoffAndCancel();
+        fallbackAndRetryPrimary();
+        bootstrapResolverFallback();
+        System.out.println("Network handoff audit passed for Wi-Fi, cellular, outages, retries and cancellation.");
+    }
+
+    private static void handoffAndReturn() {
+        var handoff = new NetworkHandoff<String>();
+        var wifi = link(WIFI, true);
+        var unvalidatedWifi = link(WIFI, false);
+        var cell = link(CELL, true);
+        handoff.begin();
+        expect(handoff.decide(List.of(cell, wifi), 0), START, WIFI, 0);
+        handoff.connected(WIFI);
+        expect(handoff.decide(List.of(cell, wifi), 200), KEEP, WIFI, 0);
+        expect(handoff.decide(List.of(unvalidatedWifi, cell), 500), START, CELL, 0);
+        handoff.connected(CELL);
+        expect(handoff.decide(List.of(unvalidatedWifi, cell), 1_000), KEEP, CELL, 0);
+        expect(handoff.decide(List.of(wifi, cell), 1_500), DEFER, WIFI, 2_000);
+        expect(handoff.decide(List.of(wifi, cell), 2_000), DEFER, WIFI, 1_500);
+        expect(handoff.decide(List.of(unvalidatedWifi, cell), 2_100), KEEP, CELL, 0);
+        expect(handoff.decide(List.of(wifi, cell), 2_500), DEFER, WIFI, 2_000);
+        expect(handoff.decide(List.of(wifi, cell), 4_500), START, WIFI, 0);
+        handoff.connected(WIFI);
+        expect(handoff.decide(List.of(cell), 5_000), START, CELL, 0);
+        handoff.connected(CELL);
+        expect(handoff.decide(List.of(link(NEW_CELL_DNS, true)), 6_000), START, NEW_CELL_DNS, 0);
+    }
+
+    private static void waitAndRecover() {
+        var handoff = new NetworkHandoff<String>();
+        handoff.begin();
+        handoff.connected(WIFI);
+        expect(handoff.decide(List.of(), 500), WAIT, null, 0);
+        expect(handoff.decide(List.of(), 5_000), WAIT, null, 0);
+        expect(handoff.decide(List.of(link(CELL, false)), 10_000), START, CELL, 0);
+        handoff.connected(CELL);
+        expect(handoff.decide(List.of(link(CELL, true)), 11_000), KEEP, CELL, 0);
+        expect(handoff.decide(List.of(link(WIFI, true)), 12_000), START, WIFI, 0);
+    }
+
+    private static void backoffAndCancel() {
+        var handoff = new NetworkHandoff<String>();
+        var cell = List.of(link(CELL, true));
+        handoff.begin();
+        expect(handoff.decide(cell, 0), START, CELL, 0);
+        long now = 100;
+        for (long delay : new long[]{1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000}) {
+            handoff.starting(CELL);
+            expect(handoff.decide(cell, now), KEEP, CELL, 0);
+            if (handoff.failed(CELL, now) != delay) throw new AssertionError("Incorrect backoff");
+            expect(handoff.decide(cell, now), DEFER, CELL, delay);
+            expect(handoff.decide(cell, now + delay - 1), DEFER, CELL, 1);
+            now += delay;
+            expect(handoff.decide(cell, now), START, CELL, 0);
+        }
+        handoff.failed(CELL, now);
+        expect(handoff.decide(List.of(link(NEW_CELL_DNS, true)), now), START, NEW_CELL_DNS, 0);
+        expect(handoff.decide(List.of(), now), WAIT, null, 0);
+        expect(handoff.decide(cell, now), START, CELL, 0);
+        handoff.failed(CELL, now);
+        handoff.stop();
+        expect(handoff.decide(cell, now + 60_000), IDLE, null, 0);
+        handoff.begin();
+        expect(handoff.decide(cell, now), START, CELL, 0);
+    }
+
+    private static void fallbackAndRetryPrimary() {
+        var handoff = new NetworkHandoff<String>();
+        var both = List.of(link(WIFI, true), link(CELL, true));
+        handoff.begin();
+        expect(handoff.decide(both, 0), START, WIFI, 0);
+        handoff.failed(WIFI, 10);
+        expect(handoff.decide(both, 10), START, CELL, 0);
+        handoff.connected(CELL);
+        expect(handoff.decide(both, 20), DEFER, WIFI, 990);
+        expect(handoff.decide(both, 1010), DEFER, WIFI, 2000);
+        expect(handoff.decide(both, 3010), START, WIFI, 0);
+        long delay = handoff.failed(WIFI, 3100);
+        if (delay != 2000) throw new AssertionError("Mobile success must preserve Wi-Fi backoff");
+        expect(handoff.decide(both, 3100), START, CELL, 0);
+        handoff.failed(CELL, 3150);
+        expect(handoff.decide(both, 3150), DEFER, WIFI, 1000);
+        expect(handoff.decide(both, 4150), START, CELL, 0);
+    }
+
+    private static NetworkHandoff.Path<String> path(String network, String dns) {
+        return new NetworkHandoff.Path<>(network, List.of(dns), network + "0");
+    }
+
+    private static void bootstrapResolverFallback() {
+        var handoff = new NetworkHandoff<String>();
+        var path = new NetworkHandoff.Path<>("wifi", List.of("192.0.2.1:53", "192.0.2.2:53"), "wifi0");
+        handoff.begin();
+        if (handoff.dnsOffset(path) != 0) throw new AssertionError("Start with the network's primary resolver");
+        handoff.failed(path, 0);
+        if (handoff.dnsOffset(path) != 1) throw new AssertionError("Try the backup after a failed attempt");
+        handoff.failed(path, 1_000);
+        if (handoff.dnsOffset(path) != 0) throw new AssertionError("Wrap after the last resolver");
+        handoff.failed(path, 3_000);
+        handoff.connected(path);
+        if (handoff.dnsOffset(path) != 0) throw new AssertionError("Clear failure history after success");
+    }
+
+    private static NetworkHandoff.Candidate<String> link(NetworkHandoff.Path<String> path, boolean validated) {
+        return new NetworkHandoff.Candidate<>(path, validated, "wifi".equals(path.network()));
+    }
+
+    private static void expect(NetworkHandoff.Decision<String> actual, NetworkHandoff.Action action,
+                               NetworkHandoff.Path<String> path, long delay) {
+        var expected = new NetworkHandoff.Decision<>(action, path, delay);
+        if (!expected.equals(actual)) throw new AssertionError("Expected " + expected + " but got " + actual);
+    }
+}

@@ -1,0 +1,399 @@
+package space.lizercool.vpn;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+import org.json.JSONTokener;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+
+import libXray.LibXray;
+
+final class Xray {
+    static final String TUN_DNS = "10.77.0.2";
+    static final String VPN_DNS = "https://1.1.1.1/dns-query";
+    static final String PROBE_HOST = "cp.cloudflare.com";
+    static final String PROBE_URL = "https://" + PROBE_HOST + "/generate_204";
+
+    record Server(String name, String transport, JSONObject outbound, String fingerprint) {}
+
+    interface PeerLookup { InetAddress[] resolve(String host) throws UnknownHostException; }
+
+    record ResolvedServer(JSONObject outbound, JSONObject hosts) {}
+
+    static final class SubscriptionFormat extends IOException {
+        final boolean emptyList;
+        SubscriptionFormat(String message) { this(message, false); }
+        SubscriptionFormat(String message, boolean emptyList) {
+            super(message);
+            this.emptyList = emptyList;
+        }
+    }
+
+    private static Object invoke(String method, JSONObject payload) throws JSONException, IOException {
+        JSONObject request = new JSONObject().put("apiVersion", 3).put("method", method).put("payload", payload);
+        JSONObject reply = new JSONObject(LibXray.invoke(request.toString()));
+        if (!reply.optBoolean("success")) throw new IOException("Xray не смог обработать операцию.");
+        return reply.opt("data");
+    }
+
+    static List<Server> parseServers(String body) throws JSONException, IOException {
+        return parseServers(body, "");
+    }
+
+    static List<Server> parseServers(String body, String retainFingerprint) throws JSONException, IOException {
+        String text = body.trim();
+        if (text.startsWith("\uFEFF")) text = text.substring(1).trim();
+        if (text.isEmpty()) throw new SubscriptionFormat("Remnawave вернул пустой ответ.");
+        if (text.startsWith("<")) throw new SubscriptionFormat("Remnawave вернул веб-страницу вместо списка серверов.");
+        if (!text.startsWith("[") && !text.startsWith("{")) {
+            try {
+                Object result = invoke("convertShareLinksToXrayJson", new JSONObject().put("text", text));
+                JSONObject parsed = result instanceof JSONObject json ? json : new JSONObject(String.valueOf(result));
+                return parseDocuments(new JSONArray().put(parsed), retainFingerprint);
+            } catch (JSONException | IOException error) {
+                throw new SubscriptionFormat("Не удалось прочитать ответ Remnawave.");
+            }
+        }
+        try {
+            checkDepth(text);
+            JSONTokener input = new JSONTokener(text);
+            Object parsed = input.nextValue();
+            if (input.nextClean() != 0) throw new JSONException("Trailing subscription data");
+            return parseDocuments(parsed instanceof JSONArray array ? array : new JSONArray().put(parsed), retainFingerprint);
+        } catch (JSONException error) {
+            throw new SubscriptionFormat("Remnawave вернул некорректный Xray JSON.");
+        }
+    }
+
+    private static List<Server> parseDocuments(JSONArray documents, String retainFingerprint) throws JSONException, IOException {
+        List<Server> servers = new ArrayList<>();
+        var configurations = new HashSet<String>();
+        for (int index = 0; index < documents.length(); index++) {
+            JSONObject document = documents.getJSONObject(index);
+            JSONArray outbounds = document.getJSONArray("outbounds");
+            String remarks = document.optString("remarks", "");
+            for (int i = 0; i < outbounds.length(); i++) {
+                JSONObject outbound = outbounds.getJSONObject(i);
+                if (jsonString(outbound, "protocol").isEmpty()) throw new JSONException("Missing outbound protocol");
+                boolean full = servers.size() == 128;
+                if (full && (retainFingerprint.isEmpty() || configurations.contains(retainFingerprint))) continue;
+                Server server = readOutbound(outbound, remarks, servers.size() + 1);
+                if (server == null || (full && !retainFingerprint.equals(server.fingerprint()))) continue;
+                if (configurations.add(server.fingerprint())) {
+                    if (full) servers.set(127, server);
+                    else servers.add(server);
+                }
+            }
+        }
+        if (servers.isEmpty()) throw noServers();
+        return Collections.unmodifiableList(servers);
+    }
+
+    private static Server readOutbound(JSONObject outbound, String remarks, int number) throws JSONException {
+        if (!"vless".equalsIgnoreCase(outbound.optString("protocol"))) return null;
+        JSONObject stream = outbound.optJSONObject("streamSettings");
+        JSONObject settings = outbound.optJSONObject("settings");
+        if (stream == null || settings == null || !"reality".equalsIgnoreCase(stream.optString("security"))
+                || !validReality(stream.optJSONObject("realitySettings")) || !hasEndpoint(settings)) return null;
+        String method = transportMethod(stream);
+        if (!Arrays.asList("grpc", "xhttp", "splithttp", "raw", "tcp").contains(method)
+                || outbound.optJSONObject("proxySettings") != null || !outbound.optString("sendThrough", "").isEmpty()
+                || settings.optJSONObject("reverse") != null || hasUnsupportedOptions(stream)) return null;
+        if (isXhttp(method) && !validDownloadStream(stream)) return null;
+
+        JSONObject local = new JSONObject().put("tag", "vpn").put("protocol", "vless")
+            .put("settings", settings).put("streamSettings", stream);
+        for (String field : new String[]{"mux", "targetStrategy"}) {
+            if (!outbound.isNull(field) && outbound.has(field)) local.put(field, outbound.get(field));
+        }
+        String tag = cleanName(outbound.optString("tag", ""));
+        String title = cleanName(remarks);
+        if (title.isEmpty()) title = tag;
+        else if (!tag.isEmpty() && !title.equals(tag) && !tag.equals("proxy")) title = cleanName(title + " · " + tag);
+        if (title.isEmpty()) title = "Сервер " + number;
+        return new Server(title, method.equals("splithttp") ? "xhttp" : method, local, fingerprint(local));
+    }
+
+    private static String transportMethod(JSONObject stream) {
+        String method = stream.optString("method", stream.optString("network", "raw")).toLowerCase(Locale.ROOT);
+        return method.isEmpty() ? "raw" : method;
+    }
+
+    private static boolean isXhttp(String method) { return "xhttp".equals(method) || "splithttp".equals(method); }
+
+    private static boolean validDownloadStream(JSONObject stream) {
+        return validXhttpSettings(stream, "xhttpSettings") && validXhttpSettings(stream, "splithttpSettings");
+    }
+
+    private static boolean validXhttpSettings(JSONObject stream, String key) {
+        if (stream.isNull(key)) return true;
+        JSONObject settings = stream.optJSONObject(key);
+        if (settings == null || !validDownloadSettings(settings)) return false;
+        JSONObject extra = settings.optJSONObject("extra");
+        return settings.isNull("extra") || (extra != null && validDownloadSettings(extra));
+    }
+
+    private static boolean validDownloadSettings(JSONObject container) {
+        if (!container.has("downloadSettings")) return true;
+        JSONObject download = container.optJSONObject("downloadSettings");
+        if (download == null) return false;
+        Object value = download.opt("port");
+        if (!(value instanceof Integer || value instanceof Long)) return false;
+        long port = ((Number) value).longValue();
+        return isXhttp(transportMethod(download)) && !jsonString(download, "address").trim().isEmpty()
+            && port > 0 && port <= 65535;
+    }
+
+    private static boolean hasEndpoint(JSONObject settings) {
+        JSONObject endpoint = settings;
+        JSONObject user = settings;
+        if (jsonString(settings, "address").isEmpty()) {
+            JSONArray list = settings.optJSONArray("vnext");
+            if (list == null || list.length() != 1) return false;
+            endpoint = list.optJSONObject(0);
+            if (endpoint == null) return false;
+            JSONArray users = endpoint.optJSONArray("users");
+            if (users == null || users.length() != 1) return false;
+            user = users.optJSONObject(0);
+        }
+        int port = endpoint.optInt("port");
+        return user != null && !jsonString(endpoint, "address").trim().isEmpty()
+            && endpoint.opt("port") instanceof Number && port > 0 && port <= 65535
+            && !jsonString(user, "id").trim().isEmpty();
+    }
+
+    private static boolean validReality(JSONObject reality) {
+        if (reality == null) return false;
+        String key = jsonString(reality, "password");
+        if (key.isEmpty()) key = jsonString(reality, "publicKey");
+        if (!key.matches("[A-Za-z0-9_-]{43}") || !jsonString(reality, "shortId").matches("([a-fA-F0-9]{2}){0,8}")) return false;
+        return java.util.Base64.getUrlDecoder().decode(key).length == 32;
+    }
+
+    private static String jsonString(JSONObject object, String key) {
+        Object value = object.opt(key);
+        return value instanceof String text ? text : "";
+    }
+
+    private static boolean hasUnsupportedOptions(Object value) {
+        if (value instanceof JSONObject object) {
+            if (!jsonString(object, "dialerProxy").isEmpty() || !jsonString(object, "masterKeyLog").isEmpty()
+                    || !jsonString(object, "privateKey").isEmpty()) return true;
+            JSONObject socket = object.optJSONObject("sockopt");
+            if (socket != null && (!socket.optString("interface", "").isEmpty() || socket.optInt("mark") != 0
+                    || socket.optJSONArray("customSockopt") != null)) return true;
+            for (var keys = object.keys(); keys.hasNext();) {
+                if (hasUnsupportedOptions(object.opt(keys.next()))) return true;
+            }
+        } else if (value instanceof JSONArray list) {
+            for (int i = 0; i < list.length(); i++) if (hasUnsupportedOptions(list.opt(i))) return true;
+        }
+        return false;
+    }
+
+    private static String cleanName(String name) {
+        String clean = name.replaceAll("[\\p{Cc}\\p{Cf}]", "").trim();
+        return clean.length() <= 100 ? clean : clean.substring(0, 100);
+    }
+
+    private static SubscriptionFormat noServers() {
+        return new SubscriptionFormat("В подписке нет подходящих серверов VLESS REALITY.", true);
+    }
+
+    private static void checkDepth(String text) throws JSONException {
+        boolean insideString = false;
+        int depth = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char next = text.charAt(i);
+            if (insideString && next == '\\') { i++; continue; }
+            if (next == '"') {
+                insideString = !insideString;
+            } else if (!insideString) {
+                if ((next == '[' || next == '{') && ++depth > 32) throw new JSONException("Subscription is nested too deeply");
+                if ((next == ']' || next == '}') && --depth < 0) throw new JSONException("Unbalanced subscription JSON");
+                if (next == '\'') throw new JSONException("Single-quoted subscription JSON");
+            }
+        }
+        if (depth != 0 || insideString) throw new JSONException("Incomplete subscription JSON");
+    }
+
+    private static String canonicalJson(Object value) {
+        if (value instanceof JSONObject object) {
+            var keys = new ArrayList<String>();
+            for (var iterator = object.keys(); iterator.hasNext();) keys.add(iterator.next());
+            Collections.sort(keys);
+            var parts = new ArrayList<String>();
+            for (String key : keys) parts.add(JSONObject.quote(key) + ":" + canonicalJson(object.opt(key)));
+            return "{" + String.join(",", parts) + "}";
+        }
+        if (value instanceof JSONArray array) {
+            var parts = new ArrayList<String>();
+            for (int i = 0; i < array.length(); i++) parts.add(canonicalJson(array.opt(i)));
+            return "[" + String.join(",", parts) + "]";
+        }
+        return value instanceof String text ? JSONObject.quote(text) : String.valueOf(value);
+    }
+
+    private static String fingerprint(JSONObject outbound) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                .digest(canonicalJson(outbound).getBytes(StandardCharsets.UTF_8));
+            return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 unavailable", impossible);
+        }
+    }
+
+    static ResolvedServer resolveServer(JSONObject source, PeerLookup lookup) throws JSONException {
+        var hosts = new JSONObject();
+        return new ResolvedServer(preferIpv4(source, hosts, lookup), hosts);
+    }
+
+    private static JSONObject preferIpv4(JSONObject source, JSONObject hosts, PeerLookup lookup) throws JSONException {
+        var outbound = new JSONObject(source.toString());
+        JSONObject settings = outbound.getJSONObject("settings");
+        String host = jsonString(settings, "address");
+        if (host.isEmpty()) host = jsonString(settings.getJSONArray("vnext").getJSONObject(0), "address");
+        JSONObject stream = outbound.getJSONObject("streamSettings");
+        JSONObject xhttp = isXhttp(transportMethod(stream)) ? xhttpSettings(stream) : null;
+        // In Xray a present null extra would replace the main XHTTP settings with an empty object.
+        if (xhttp != null && xhttp.opt("extra") == JSONObject.NULL) xhttp.remove("extra");
+        JSONObject container = xhttp != null && xhttp.has("extra") ? xhttp.optJSONObject("extra") : xhttp;
+        JSONObject download = container == null ? null : container.optJSONObject("downloadSettings");
+        if (download != null) {
+            // With penetrate enabled XHTTP uses the main socket settings for both peers.
+            JSONObject socket = stream.optJSONObject("sockopt");
+            boolean shared = socket != null && socket.optBoolean("penetrate");
+            String downloadHost = jsonString(download, "address");
+            boolean downloadResolved = resolvePeer(downloadHost, hosts, lookup);
+            if (!shared && downloadResolved) defaultIpv4Preference(download);
+            if (shared && !downloadResolved && !ipLiteral(downloadHost)) return outbound;
+        }
+        if (resolvePeer(host, hosts, lookup)) defaultIpv4Preference(stream);
+        return outbound;
+    }
+
+    private static JSONObject xhttpSettings(JSONObject stream) {
+        JSONObject settings = stream.optJSONObject("xhttpSettings");
+        return settings == null ? stream.optJSONObject("splithttpSettings") : settings;
+    }
+
+    private static boolean resolvePeer(String host, JSONObject hosts, PeerLookup lookup) throws JSONException {
+        if (host.isEmpty() || ipLiteral(host)) return false;
+        String key = "full:" + (host.endsWith(".") ? host.substring(0, host.length() - 1) : host);
+        if (hosts.has(key)) return true;
+        try {
+            var addresses = new JSONArray();
+            for (InetAddress address : lookup.resolve(host)) {
+                String ip = address.getHostAddress();
+                if (ip.indexOf('%') < 0) addresses.put(ip);
+            }
+            if (addresses.length() == 0) return false;
+            hosts.put(key, addresses);
+            return true;
+        } catch (UnknownHostException | SecurityException unavailable) { return false; }
+    }
+
+    private static boolean ipLiteral(String host) { return host.indexOf(':') >= 0 || host.matches("[0-9.]+"); }
+
+    private static void defaultIpv4Preference(JSONObject stream) throws JSONException {
+        JSONObject socket = stream.optJSONObject("sockopt");
+        if (socket == null) socket = new JSONObject();
+        String strategy = socket.optString("domainStrategy", "AsIs");
+        if (!strategy.isEmpty() && !"AsIs".equalsIgnoreCase(strategy) && !"UseIP".equalsIgnoreCase(strategy)) return;
+        socket.put("domainStrategy", "UseIP");
+        if (socket.isNull("happyEyeballs")) {
+            socket.put("happyEyeballs", new JSONObject().put("prioritizeIPv6", false)
+                .put("interleave", 1).put("tryDelayMs", 250).put("maxConcurrentTry", 2));
+        }
+        stream.put("sockopt", socket);
+    }
+
+    static JSONObject config(ResolvedServer server, RoutePolicy policy, int fd, int probePort, String password) throws JSONException {
+        JSONArray gateways = new JSONArray().put("10.77.0.1/30").put("fd77::1/126");
+        JSONObject tun = new JSONObject().put("tag", "tun").put("protocol", "tun")
+            .put("settings", new JSONObject().put("name", "lizercool0").put("mtu", 1400).put("gateway", gateways))
+            .put("sniffing", new JSONObject().put("enabled", true).put("routeOnly", true)
+                .put("destOverride", new JSONArray().put("http").put("tls").put("quic")));
+        JSONArray inbounds = new JSONArray().put(tun).put(probeInbound(probePort,
+            new JSONArray().put(new JSONObject().put("user", probeUser(0)).put("pass", password))));
+        JSONArray outbounds = new JSONArray().put(server.outbound()).put(new JSONObject().put("tag", "direct")
+            .put("protocol", "freedom")).put(new JSONObject().put("tag", "dns-out").put("protocol", "dns"))
+            .put(new JSONObject().put("tag", "blocked").put("protocol", "blackhole"));
+        JSONArray routes = new JSONArray().put(new JSONObject().put("type", "field").put("port", "53")
+            .put("inboundTag", new JSONArray().put("tun")).put("outboundTag", "dns-out"))
+            .put(new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("dns-query"))
+            .put("outboundTag", "vpn"))
+            .put(probeRoute(probeUser(0), PROBE_HOST, 443, "vpn"))
+            .put(new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("probe"))
+                .put("outboundTag", "blocked"));
+        JSONArray user = policy.xrayRules();
+        for (int i = 0; i < user.length(); i++) routes.put(user.get(i));
+        return new JSONObject().put("env", new JSONObject().put("xray.tun.fd", Integer.toString(fd)))
+            .put("inbounds", inbounds).put("outbounds", outbounds)
+            .put("routing", new JSONObject().put("domainStrategy", "AsIs").put("rules", routes))
+            .put("dns", new JSONObject().put("tag", "dns-query").put("hosts", server.hosts())
+                .put("servers", new JSONArray().put(VPN_DNS)))
+            .put("log", new JSONObject().put("loglevel", "none").put("access", "none").put("error", "none"));
+    }
+
+    static void start(JSONObject configuration) throws JSONException, IOException {
+        invoke("runXray", new JSONObject().put("xrayJson", configuration.toString()));
+    }
+
+    static String probeUser(int index) { return "probe-" + index + "@local"; }
+
+    static JSONObject proxyProbeConfig(List<JSONObject> servers, int port, String password, String target, int targetPort, PeerLookup lookup)
+            throws JSONException {
+        var accounts = new JSONArray();
+        var rules = new JSONArray();
+        var hosts = new JSONObject();
+        var outbounds = new JSONArray().put(new JSONObject().put("tag", "blocked").put("protocol", "blackhole"));
+        for (int i = 0; i < servers.size(); i++) {
+            var source = servers.get(i);
+            if (!"vpn".equals(source.optString("tag")) || !"vless".equals(source.optString("protocol"))) {
+                throw new JSONException("Unsupported probe outbound");
+            }
+            var outbound = preferIpv4(source, hosts, lookup);
+            String user = probeUser(i);
+            String tag = "probe-" + i;
+            accounts.put(new JSONObject().put("user", user).put("pass", password));
+            outbounds.put(outbound.put("tag", tag));
+            rules.put(probeRoute(user, target, targetPort, tag));
+        }
+        return new JSONObject().put("inbounds", new JSONArray().put(probeInbound(port, accounts)))
+            .put("outbounds", outbounds).put("routing", new JSONObject().put("rules", rules))
+            .put("dns", new JSONObject().put("hosts", hosts))
+            .put("log", new JSONObject().put("loglevel", "none").put("access", "none").put("error", "none"));
+    }
+
+    private static JSONObject probeInbound(int port, JSONArray accounts) throws JSONException {
+        return new JSONObject().put("tag", "probe").put("protocol", "http").put("listen", "127.0.0.1")
+            .put("port", port).put("settings", new JSONObject().put("accounts", accounts));
+    }
+
+    private static JSONObject probeRoute(String user, String target, int port, String outbound) throws JSONException {
+        return new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("probe"))
+            .put("user", new JSONArray().put(user)).put("domain", new JSONArray().put("full:" + target))
+            .put("port", port).put("outboundTag", outbound);
+    }
+
+    static void stop() throws JSONException, IOException { invoke("stopXray", new JSONObject()); }
+
+    static String version() throws JSONException, IOException {
+        Object data = invoke("xrayVersion", new JSONObject());
+        return data instanceof JSONObject json ? json.optString("version") : String.valueOf(data);
+    }
+}
