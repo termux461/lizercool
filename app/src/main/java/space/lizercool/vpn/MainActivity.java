@@ -109,7 +109,8 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         store = new SessionStore(this);
-        api = new LizercoolApi(store::deviceId, getSystemService(ConnectivityManager.class), versionName());
+        api = new LizercoolApi(store::deviceId, getSystemService(ConnectivityManager.class), versionName(),
+            () -> TunnelService.requiresPhysicalNetwork() || store.protectAfterRestart());
         ping = new ProxyPingClient(this);
         policy = store.policy();
         loadSession();
@@ -1018,21 +1019,25 @@ public final class MainActivity extends Activity {
         render();
         io.execute(() -> {
             String candidate = "";
+            var stage = SubscriptionCheck.SignInStage.LOGIN;
             try {
                 candidate = api.login(key);
+                stage = SubscriptionCheck.SignInStage.ACCOUNT;
                 LizercoolApi.Account next = api.me(candidate);
                 List<Xray.Server> loaded = Collections.emptyList();
                 String notice = "";
                 if (next.active()) {
+                    stage = SubscriptionCheck.SignInStage.SERVERS;
                     try { loaded = Xray.parseServers(api.subscription(next)); }
                     catch (Exception | LinkageError failure) {
                         if (!old.isEmpty()) throw failure;
-                        notice = SubscriptionCheck.subscriptionMessage(failure);
+                        notice = SubscriptionCheck.signInMessage(stage, failure);
                     }
                 }
                 List<Xray.Server> list = loaded;
                 String resultMessage = notice;
                 if (!old.isEmpty() && list.isEmpty()) throw new LizercoolApi.Failure(0, next.description());
+                stage = SubscriptionCheck.SignInStage.SAVE_SESSION;
                 store.replaceSession(old, candidate);
                 if (!old.isEmpty()) TunnelService.invalidateSession(old, "Ключ доступа изменён");
                 String saved = candidate;
@@ -1054,7 +1059,7 @@ public final class MainActivity extends Activity {
                 if (!old.isEmpty()) try { api.logout(old); } catch (Exception ignored) {}
             } catch (Exception | LinkageError failure) {
                 if (!candidate.isEmpty()) try { api.logout(candidate); } catch (Exception ignored) {}
-                failureMessage(failure);
+                failureMessage(SubscriptionCheck.signInMessage(stage, failure));
             }
         });
     }
@@ -1120,12 +1125,11 @@ public final class MainActivity extends Activity {
             || TunnelService.state == TunnelService.State.PROTECTING;
     }
 
-    private void failureMessage(Throwable error) {
+    private void failureMessage(String notice) {
         runOnUiThread(() -> {
             if (isDestroyed()) return;
             busy = false;
-            message = error instanceof Xray.SubscriptionFormat format ? format.getMessage() :
-                error instanceof LizercoolApi.Failure expected ? expected.getMessage() : "Не удалось проверить подписку.";
+            message = notice;
             render();
         });
     }

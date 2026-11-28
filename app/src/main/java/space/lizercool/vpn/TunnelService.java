@@ -111,6 +111,8 @@ public final class TunnelService extends VpnService {
     }
     static void observe(Observer observer) { observers.add(observer); }
     static void removeObserver(Observer observer) { observers.remove(observer); }
+    static boolean requiresPhysicalNetwork() { return runningService != null || state != State.OFF; }
+
     static void subscriptionRefreshed(String session, String retained, SubscriptionCheck.Result result) {
         TunnelService service = runningService;
         if (service != null) service.execute(() -> service.applySubscription(session, retained, result, false));
@@ -218,7 +220,7 @@ public final class TunnelService extends VpnService {
         super.onCreate();
         store = new SessionStore(this);
         networkManager = getSystemService(ConnectivityManager.class);
-        api = new LizercoolApi(store::deviceId, networkManager, versionName());
+        api = new LizercoolApi(store::deviceId, networkManager, versionName(), () -> true);
         alarmManager = getSystemService(AlarmManager.class);
         getSystemService(NotificationManager.class).createNotificationChannel(
             new NotificationChannel(CHANNEL, "VPN Lizercool", NotificationManager.IMPORTANCE_LOW));

@@ -5,7 +5,18 @@ import java.util.List;
 import java.io.IOException;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
+import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.net.URLConnection;
+import java.net.URLStreamHandler;
+import java.net.UnknownHostException;
+import java.security.GeneralSecurityException;
 import java.time.OffsetDateTime;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import javax.net.ssl.SSLException;
 
 import android.content.SharedPreferences;
 
@@ -24,11 +35,59 @@ public final class ApiAudit {
         checkAccountResponses();
         checkSubscriptionOrigin();
         checkProtectionCommitFailure();
+        checkSignInMessages();
+        checkAccountRequestRouting();
         if (!LizercoolApi.validSessionCookie("session=fixture.v1"))
             throw new AssertionError("Session tokens may contain dots");
         if (LizercoolApi.validSessionCookie("session=fixture.v1; other=fixture"))
             throw new AssertionError("Unexpected cookie syntax");
         System.out.println("Remnawave access control audit passed for HWID, HTTP status, incomplete accounts and URL checks.");
+    }
+
+    private static void checkAccountRequestRouting() throws IOException {
+        var defaultConnections = new AtomicInteger();
+        var physicalRequired = new AtomicBoolean();
+        URL fixture = new URL(null, "https://lizercoolvpn.space/fixture", new URLStreamHandler() {
+            @Override protected URLConnection openConnection(URL url) {
+                defaultConnections.incrementAndGet();
+                return new HttpURLConnection(url) {
+                    @Override public void connect() {}
+                    @Override public void disconnect() {}
+                    @Override public boolean usingProxy() { return false; }
+                };
+            }
+        });
+        var api = new LizercoolApi(() -> "fixture-device", null, "0.1.14", physicalRequired::get);
+        api.connection(fixture).disconnect();
+        if (defaultConnections.get() != 1) throw new AssertionError("Use Android default routing before starting VPN");
+        physicalRequired.set(true);
+        try {
+            api.connection(fixture).disconnect();
+            throw new AssertionError("Do not use the default network when a physical link is required");
+        } catch (LizercoolApi.Failure expected) {
+            if (defaultConnections.get() != 1) throw new AssertionError("Do not fall back to default routing in protected mode");
+        }
+    }
+
+    private static void checkSignInMessages() {
+        var login = SubscriptionCheck.SignInStage.LOGIN;
+        var account = SubscriptionCheck.SignInStage.ACCOUNT;
+        var save = SubscriptionCheck.SignInStage.SAVE_SESSION;
+        if (!SubscriptionCheck.signInMessage(login, new UnknownHostException()).contains("адрес Lizercool")
+                || !SubscriptionCheck.signInMessage(login, new SSLException("synthetic diagnostic")).contains("защищённое соединение")
+                || !SubscriptionCheck.signInMessage(account, new SocketTimeoutException()).contains("вовремя")
+                || !SubscriptionCheck.signInMessage(account, new IOException()).contains("данные подписки")
+                || !SubscriptionCheck.signInMessage(save, new GeneralSecurityException()).contains("сохранить сессию")) {
+            throw new AssertionError("Sign-in errors must identify the failed step");
+        }
+        String fixture = "synthetic detail must not be shown";
+        if (SubscriptionCheck.signInMessage(login, new IOException(fixture)).contains(fixture)) {
+            throw new AssertionError("Do not expose exception details during sign-in");
+        }
+        if (!SubscriptionCheck.signInMessage(login, new LizercoolApi.Failure(401, "Неверный ключ Lizercool."))
+                .equals("Неверный ключ Lizercool.")) {
+            throw new AssertionError("Keep explicit access errors");
+        }
     }
 
     private static void checkProtectionCommitFailure() {

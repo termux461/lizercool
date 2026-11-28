@@ -16,6 +16,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.Locale;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -28,6 +29,7 @@ final class LizercoolApi {
     private final Supplier<String> hwid;
     private final ConnectivityManager networkManager;
     private final String userAgent;
+    private final BooleanSupplier requirePhysicalNetwork;
 
     record Account(String status, String subscriptionUrl, boolean blocked, Instant expiresAt) {
         boolean active() {
@@ -61,13 +63,16 @@ final class LizercoolApi {
         SubscriptionDenied(int code, String message) { super(code, message); }
     }
 
-    LizercoolApi(Supplier<String> hwid, ConnectivityManager networkManager, String version) {
+    LizercoolApi(Supplier<String> hwid, ConnectivityManager networkManager, String version,
+                BooleanSupplier requirePhysicalNetwork) {
         this.hwid = hwid;
         this.networkManager = networkManager;
+        this.requirePhysicalNetwork = requirePhysicalNetwork;
         userAgent = version.isEmpty() ? "Lizercool (Android)" : "Lizercool/" + version + " (Android)";
     }
 
     Network physicalNetwork() {
+        if (networkManager == null) return null;
         Network physical = null;
         int best = -1;
         Network active = networkManager.getActiveNetwork();
@@ -90,11 +95,12 @@ final class LizercoolApi {
         return physical;
     }
 
-    private HttpURLConnection connection(URL url) throws IOException {
+    HttpURLConnection connection(URL url) throws IOException {
+        if (!requirePhysicalNetwork.getAsBoolean()) return (HttpURLConnection) url.openConnection();
         // Selecting the physical network sets the protection mark for the VPN owner's sockets in Android netd.
         Network physical = physicalNetwork();
         if (physical != null) return (HttpURLConnection) physical.openConnection(url, Proxy.NO_PROXY);
-        throw new IOException("Нет доступной физической сети для проверки подписки.");
+        throw new Failure(0, "Нет доступной сети для связи с Lizercool.");
     }
 
     String login(String key) throws Exception {
@@ -112,7 +118,7 @@ final class LizercoolApi {
                     if (validSessionCookie(pair)) return pair;
                 }
             }
-            throw new IOException("Сервис не вернул сессию.");
+            throw new Failure(0, "Сайт не вернул сессию входа. Повторите попытку.");
         } finally { c.disconnect(); }
     }
 

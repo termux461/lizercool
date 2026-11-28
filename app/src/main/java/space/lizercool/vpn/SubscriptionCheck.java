@@ -1,5 +1,7 @@
 package space.lizercool.vpn;
 
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -9,7 +11,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
 
+import javax.net.ssl.SSLException;
+
 final class SubscriptionCheck {
+    enum SignInStage { LOGIN, ACCOUNT, SERVERS, SAVE_SESSION }
+
     record Result(LizercoolApi.Account account, List<Xray.Server> servers, boolean sessionExpired, String notice) {
         String revokedReason(String fingerprint) {
             if (sessionExpired) return "Сессия истекла";
@@ -77,5 +83,18 @@ final class SubscriptionCheck {
         if (failure instanceof Xray.SubscriptionFormat format) return format.getMessage();
         if (failure instanceof LizercoolApi.Failure expected) return expected.getMessage();
         return "Не удалось загрузить список серверов Remnawave.";
+    }
+
+    static String signInMessage(SignInStage stage, Throwable failure) {
+        if (failure instanceof LizercoolApi.Failure expected) return expected.getMessage();
+        if (failure instanceof UnknownHostException) return "Не удалось найти адрес Lizercool. Проверьте подключение к интернету.";
+        if (failure instanceof SocketTimeoutException) return "Сервис не ответил вовремя. Повторите попытку.";
+        if (failure instanceof SSLException) return "Не удалось установить защищённое соединение с сервисом.";
+        return switch (stage) {
+            case LOGIN -> "Не удалось связаться с сайтом Lizercool для входа.";
+            case ACCOUNT -> "Не удалось получить данные подписки из личного кабинета.";
+            case SERVERS -> subscriptionMessage(failure);
+            case SAVE_SESSION -> "Android не смог сохранить сессию входа. Повторите попытку.";
+        };
     }
 }
