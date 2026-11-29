@@ -1,6 +1,7 @@
 package space.lizercool.vpn;
 
 import android.Manifest;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
@@ -15,6 +16,8 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.net.ConnectivityManager;
 import android.net.Uri;
 import android.net.VpnService;
@@ -22,6 +25,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -29,14 +33,19 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.animation.LinearInterpolator;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -47,32 +56,47 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import space.lizercool.vpn.VpnIcon.Glyph;
+
 public final class MainActivity extends Activity {
     private static final int VPN_PERMISSION = 23;
     private static final int NOTIFICATIONS_PERMISSION = 24;
+    private static final int INSTALL_UPDATE = 25;
+    private static final int MOTION_MS = 180;
     private static final long PING_ALL_TIMEOUT_MS = 180_000;
     private static final ExecutorService io = Executors.newSingleThreadExecutor();
     private static final ExecutorService updateIo = Executors.newSingleThreadExecutor();
-    private static final long UPDATE_INTERVAL_MS = 24L * 60 * 60 * 1000;
+    private static final UpdateSchedule updateSchedule = new UpdateSchedule();
     private static final Handler updateMain = new Handler(Looper.getMainLooper());
     private static WeakReference<MainActivity> updateObserver = new WeakReference<>(null);
+    private static final Runnable retryUpdate = () -> {
+        MainActivity activity = updateObserver.get();
+        if (activity != null && activity.updatesEnabled()) activity.checkForUpdate(false);
+    };
     private static boolean updateBusy;
     private static GitHubUpdates.Release updateOffer;
-    private static boolean updateReady;
+    private enum UpdatePhase { IDLE, AVAILABLE, DOWNLOADING, READY, INSTALLING, INSTALLED, DOWNLOAD_ERROR, INSTALL_ERROR }
+    private static UpdatePhase updatePhase = UpdatePhase.IDLE;
+    private static int updatePercent;
+    private static String updateStatus = "";
+    private static boolean updateDismissed;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private static final int PURPLE = 0xff5636d4;
-    private static final int LIME = 0xffd9fa91;
-    private static final int ON_HERO = 0xfff9f7ff;
-    private static final int HERO_SUB = 0xffcbc2e2;
-    private int ink, muted, surface, card, border, accent, pale, primary, hero;
+    private static final int PRIMARY = 0xff5738d2;
+    private int ink, muted, surface, card, border, accent, pale, primary, success, danger, liveSurface;
+    private boolean awaitingVpnPermission;
+    private String renderedPage = "";
+    private LinearLayout updateBanner;
+    private TextView updateProgressLabel;
+    private ProgressBar updateProgress;
     private SessionStore store;
     private LizercoolApi api;
     private ProxyPingClient ping;
-    private record PingRun(String session, List<Xray.Server> targets, boolean all) {}
+    private record PingRun(String session, List<Xray.Server> targets, boolean all, boolean automatic) {}
     private final Map<String, Integer> pingResults = new HashMap<>();
     private PingRun pingRun;
     private final Runnable pingDeadline = this::expirePing;
@@ -93,10 +117,12 @@ public final class MainActivity extends Activity {
     private ScrollView contentScroll;
     private ListView serverList;
     private Button serverPingButton;
+    private Button autoServerButton;
     private final TunnelService.Observer tunnelObserver = new TunnelService.Observer() {
         @Override public void changed(TunnelService.State next) {
-            if (("home".equals(page) && !busy) || "logs".equals(page) || cookie.isEmpty()
+            if ("home".equals(page) || "logs".equals(page) || cookie.isEmpty()
                     || !stoppedWarning().isEmpty()) render();
+            else updateServerRows();
         }
 
         @Override public void subscriptionChanged(String session, SubscriptionCheck.Result result) {
@@ -113,6 +139,10 @@ public final class MainActivity extends Activity {
             () -> TunnelService.requiresPhysicalNetwork() || store.protectAfterRestart());
         ping = new ProxyPingClient(this);
         policy = store.policy();
+        if (state != null) {
+            page = state.getString("page", "home");
+            awaitingVpnPermission = state.getBoolean("awaitingVpnPermission");
+        }
         loadSession();
     }
 
@@ -127,7 +157,7 @@ public final class MainActivity extends Activity {
                 storageUnavailable = saved.unavailable();
                 cookie = saved.cookie();
                 SubscriptionSnapshot snapshot = loadedSubscription;
-                if (!cookie.isEmpty() && snapshot != null && snapshot.session.equals(cookie) && snapshot.account.active()) {
+                if (!cookie.isEmpty() && snapshot != null && snapshot.session.equals(cookie)) {
                     account = snapshot.account;
                     servers = snapshot.servers;
                     for (int i = 0; i < servers.size(); i++) {
@@ -139,6 +169,22 @@ public final class MainActivity extends Activity {
                 else refresh();
             });
         });
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        state.putString("page", page);
+        state.putBoolean("awaitingVpnPermission", awaitingVpnPermission);
+        super.onSaveInstanceState(state);
+    }
+
+    @Override public void onBackPressed() {
+        switch (page) {
+            case "ping", "logs", "about" -> show("settings");
+            case "account" -> show("servers");
+            case "key" -> { if (cookie.isEmpty()) super.onBackPressed(); else show("account"); }
+            case "servers", "routes", "settings" -> show("home");
+            default -> super.onBackPressed();
+        }
     }
 
     @Override protected void onStart() {
@@ -155,13 +201,18 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        TunnelService.recheckExpiry();
         updateObserver = new WeakReference<>(this);
-        showUpdatePrompt();
+        confirmInstalledUpdate();
+        renderUpdateBanner();
         if (updatesEnabled()) checkForUpdate(false);
     }
 
     @Override protected void onPause() {
-        if (updateObserver.get() == this) updateObserver.clear();
+        if (updateObserver.get() == this) {
+            updateObserver.clear();
+            updateMain.removeCallbacks(retryUpdate);
+        }
         super.onPause();
     }
 
@@ -174,15 +225,43 @@ public final class MainActivity extends Activity {
 
     private void colors() {
         boolean dark = store.dark();
-        ink = dark ? 0xfff5f1ff : 0xff211b32;
-        muted = dark ? 0xffc1b5d4 : 0xff625b75;
-        surface = dark ? 0xff1b1727 : 0xfffaf9fd;
-        card = dark ? 0xff282238 : Color.WHITE;
-        border = dark ? 0xff423954 : 0xffe3deed;
-        accent = dark ? 0xffc8afff : PURPLE;
-        primary = dark ? 0xff6b46dc : PURPLE;
-        pale = dark ? 0xff383052 : 0xffede8ff;
-        hero = dark ? 0xff251b3e : 0xff21183c;
+        ink = dark ? 0xfff2f0fc : 0xff1a192a;
+        muted = dark ? 0xffb6b4cd : 0xff595971;
+        surface = dark ? 0xff11121c : 0xfff3f3f9;
+        card = dark ? 0xff1b1d2b : Color.WHITE;
+        border = dark ? 0xff3a3c52 : 0xffd8d7e7;
+        accent = dark ? 0xffc4b4ff : PRIMARY;
+        primary = dark ? 0xff694adc : PRIMARY;
+        pale = dark ? 0xff31284e : 0xffeae4ff;
+        success = dark ? 0xff8ce5b6 : 0xff166546;
+        danger = dark ? 0xffffb4ba : 0xffa32338;
+        liveSurface = dark ? 0xff17382f : 0xffddf5e8;
+    }
+
+    private int pageInset() {
+        int width = getResources().getConfiguration().screenWidthDp;
+        return dp(Math.max(20, (width - 560) / 2f));
+    }
+
+    private boolean motionEnabled() {
+        return ValueAnimator.areAnimatorsEnabled();
+    }
+
+    private void clickable(View target, Runnable action) {
+        target.setOnClickListener(v -> action.run());
+        target.setFocusable(true);
+        target.setForeground(new RippleDrawable(ColorStateList.valueOf(store.dark() ? 0x30ffffff : 0x205738d2),
+            null, background(Color.WHITE, 14, false)));
+    }
+
+    private FrameLayout iconButton(Glyph glyph, String label, Runnable action) {
+        var control = new FrameLayout(this);
+        control.setMinimumWidth(dp(48));
+        control.setMinimumHeight(dp(48));
+        control.setContentDescription(label);
+        control.addView(new VpnIcon(this, glyph, accent), new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
+        clickable(control, action);
+        return control;
     }
 
     private GradientDrawable background(int color, int radius, boolean stroke) {
@@ -225,18 +304,22 @@ public final class MainActivity extends Activity {
         view.setAllCaps(false);
         view.setText(text);
         view.setTextSize(15);
-        view.setTextColor(fg);
         view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         view.setMinimumHeight(dp(48));
         view.setPadding(dp(10), dp(6), dp(10), dp(6));
-        view.setBackground(background(bg, 14, bg == card));
-        view.setOnClickListener(v -> click.run());
+        var fill = new StateListDrawable();
+        fill.addState(new int[]{-android.R.attr.state_enabled}, background(bg == primary ? pale : bg, 14, bg == card));
+        fill.addState(new int[]{}, background(bg, 14, bg == card));
+        view.setBackground(fill);
+        clickable(view, click);
+        view.setTextColor(new ColorStateList(new int[][]{new int[]{-android.R.attr.state_enabled}, new int[]{}},
+            new int[]{muted, fg}));
         return view;
     }
 
     private LinearLayout card(String title, String detail, int bg) {
         LinearLayout view = column();
-        view.setPadding(dp(14), dp(12), dp(14), dp(12));
+        view.setPadding(dp(16), dp(14), dp(16), dp(14));
         view.setBackground(background(bg, 16, bg == card));
         view.addView(text(title, 16, ink, true));
         if (!detail.isEmpty()) add(view, text(detail, 13, muted, false), 4);
@@ -249,22 +332,26 @@ public final class MainActivity extends Activity {
     }
 
     private void show(String next) {
+        if (next.equals(page)) return;
         page = next;
         message = "";
         render();
     }
 
     private static String stoppedWarning() {
-        return TunnelService.state == TunnelService.State.OFF ? TunnelService.detail : "";
+        return TunnelService.state == TunnelService.State.OFF || TunnelService.state == TunnelService.State.FAILED
+            ? TunnelService.detail : "";
     }
 
     private void render() {
+        int previousScroll = contentScroll == null || !page.equals(renderedPage) ? 0 : contentScroll.getScrollY();
         int firstServerRow = serverList == null ? 0 : serverList.getFirstVisiblePosition();
         int firstServerTop = serverList == null || serverList.getChildCount() == 0 ? 0 : serverList.getChildAt(0).getTop();
         colors();
         LinearLayout root = column();
         root.setBackgroundColor(surface);
-        getWindow().getDecorView().setSystemUiVisibility(store.dark() ? 0 : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        getWindow().getDecorView().setSystemUiVisibility(store.dark() ? 0 :
+            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
                 var system = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
@@ -279,9 +366,14 @@ public final class MainActivity extends Activity {
         contentScroll = scroll;
         serverList = null;
         serverPingButton = null;
+        autoServerButton = null;
+        updateBanner = column();
+        updateBanner.setPadding(pageInset(), dp(6), pageInset(), 0);
+        updateBanner.setVisibility(View.GONE);
+        root.addView(updateBanner, new LinearLayout.LayoutParams(-1, -2));
         scroll.setFillViewport(true);
         body = column();
-        body.setPadding(dp(20), dp(14), dp(20), dp(16));
+        body.setPadding(pageInset(), dp(14), pageInset(), dp(16));
         boolean showServers = !cookie.isEmpty() && "servers".equals(page);
         if (showServers) {
             serverList = new ListView(this);
@@ -295,6 +387,7 @@ public final class MainActivity extends Activity {
         }
         setContentView(root);
         root.requestApplyInsets();
+        renderUpdateBanner();
 
         boolean showKey = cookie.isEmpty() || "key".equals(page);
         String warning = stoppedWarning();
@@ -304,7 +397,7 @@ public final class MainActivity extends Activity {
             return;
         }
         if (!message.isEmpty()) add(body, card(message, "", pale), 0);
-        if (busy) add(body, text("Загрузка…", 14, muted, false), 9);
+        if (busy && !showServers) add(body, text("Загрузка…", 14, muted, false), 9);
         switch (page) {
             case "servers" -> buildServers();
             case "routes" -> buildRoutes();
@@ -315,28 +408,78 @@ public final class MainActivity extends Activity {
             case "about" -> buildAbout();
             default -> buildHome();
         }
+        boolean transition = !renderedPage.isEmpty() && !renderedPage.equals(page);
+        root.addView(navigation(transition));
+        if (serverList == null && previousScroll > 0) scroll.post(() -> scroll.scrollTo(0, previousScroll));
+        if (transition && motionEnabled()) {
+            View content = serverList == null ? scroll : serverList;
+            content.setAlpha(0.72f);
+            content.setTranslationY(dp(6));
+            content.animate().alpha(1).translationY(0).setDuration(MOTION_MS).start();
+        }
+        renderedPage = page;
+        if (serverList != null && (firstServerRow != 0 || firstServerTop != 0)) {
+            serverList.setSelectionFromTop(Math.min(firstServerRow, serverList.getCount() - 1), firstServerTop);
+        }
+    }
+
+    private enum Tab {
+        HOME("home", "Главная", Glyph.SHIELD), SERVERS("servers", "Серверы", Glyph.SERVERS),
+        ROUTES("routes", "Правила", Glyph.ROUTES), SETTINGS("settings", "Настройки", Glyph.SETTINGS);
+
+        final String page;
+        final String title;
+        final Glyph icon;
+        Tab(String page, String title, Glyph icon) {
+            this.page = page;
+            this.title = title;
+            this.icon = icon;
+        }
+    }
+
+    private View navigation(boolean transition) {
+        LinearLayout rail = column();
+        rail.setBackgroundColor(card);
+        var divider = new View(this);
+        divider.setBackgroundColor(border);
+        rail.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
         LinearLayout nav = row();
-        nav.setPadding(dp(8), dp(5), dp(8), dp(7));
+        nav.setPadding(pageInset() - dp(12), dp(4), pageInset() - dp(12), dp(5));
+        rail.addView(nav, new LinearLayout.LayoutParams(-1, -2));
         String currentTab = switch (page) {
             case "account" -> "servers";
             case "ping", "logs", "about" -> "settings";
             default -> page;
         };
-        for (String[] tab : new String[][]{{"home", "Главная"}, {"servers", "Серверы"},
-                {"routes", "Правила"}, {"settings", "Настройки"}}) {
-            boolean active = tab[0].equals(currentTab);
-            Button item = button(tab[1], active ? pale : surface, active ? accent : muted, () -> show(tab[0]));
-            item.setSingleLine(true);
-            item.setPadding(dp(3), 0, dp(3), 0);
-            item.setTextSize(13);
-            item.setAutoSizeTextTypeUniformWithConfiguration(10, 13, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+        for (Tab tab : Tab.values()) {
+            boolean active = tab.page.equals(currentTab);
+            int foreground = active ? accent : muted;
+            var item = column();
+            item.setGravity(Gravity.CENTER);
+            item.setPadding(dp(2), dp(4), dp(2), dp(4));
+            item.setMinimumHeight(dp(60));
             item.setSelected(active);
-            nav.addView(item, new LinearLayout.LayoutParams(0, dp(48), 1));
+            item.setContentDescription(tab.title);
+            item.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+            var pill = new FrameLayout(this);
+            pill.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            if (active) pill.setBackground(background(pale, 16, false));
+            pill.addView(new VpnIcon(this, tab.icon, foreground), new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
+            item.addView(pill, new LinearLayout.LayoutParams(dp(52), dp(30)));
+            TextView label = text(tab.title, 12, foreground, true);
+            label.setGravity(Gravity.CENTER);
+            label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            label.setMaxLines(2);
+            add(item, label, 2);
+            clickable(item, () -> show(tab.page));
+            nav.addView(item, new LinearLayout.LayoutParams(0, -2, 1));
+            if (active && transition && motionEnabled()) {
+                pill.setScaleX(0.72f);
+                pill.setAlpha(0.45f);
+                pill.animate().scaleX(1f).alpha(1f).setDuration(MOTION_MS).start();
+            }
         }
-        root.addView(nav);
-        if (serverList != null && (firstServerRow != 0 || firstServerTop != 0)) {
-            serverList.setSelectionFromTop(Math.min(firstServerRow, serverList.getCount() - 1), firstServerTop);
-        }
+        return rail;
     }
 
     private void buildKey() {
@@ -379,95 +522,182 @@ public final class MainActivity extends Activity {
 
     private void buildHome() {
         LinearLayout header = row();
-        header.addView(text("Lizercool", 26, ink, true), new LinearLayout.LayoutParams(0, -2, 1));
-        header.addView(button(store.dark() ? "Светлая" : "Тёмная", card, accent, () -> {
-            store.dark(!store.dark());
-            render();
-        }));
+        header.addView(text("Lizercool", 30, ink, true), new LinearLayout.LayoutParams(0, -2, 1));
+        header.addView(iconButton(store.dark() ? Glyph.SUN : Glyph.MOON,
+            store.dark() ? "Включить светлую тему" : "Включить тёмную тему", () -> {
+                store.dark(!store.dark());
+                render();
+            }));
         body.addView(header);
 
         TunnelService.State state = TunnelService.state;
-        LinearLayout heroView = column();
-        heroView.setPadding(dp(16), dp(14), dp(16), dp(16));
-        heroView.setBackground(background(hero, 24, false));
-        heroView.addView(text("VPN                                     VLESS / REALITY", 12, HERO_SUB, true));
-        heroView.addView(new Radar(state), new LinearLayout.LayoutParams(-1, dp(125)));
+        boolean waitingToStart = awaitingVpnPermission || TunnelService.connectQueued();
+        if (waitingToStart && (state == TunnelService.State.OFF || state == TunnelService.State.FAILED)) {
+            state = TunnelService.State.STARTING;
+        }
+        if (TunnelService.stopQueued()) state = TunnelService.State.STOPPING;
+        boolean moving = switch (state) {
+            case STARTING, RECONNECTING, WAITING, PROTECTING, STOPPING -> true;
+            default -> false;
+        };
+        boolean retrying = state == TunnelService.State.BLOCKED && TunnelService.activeServer != null;
         String heading = switch (state) {
             case STARTING -> "Подключение";
-            case CONNECTED -> "Подключён";
+            case CONNECTED -> "Подключено";
+            case RECONNECTING, WAITING -> "Переподключение";
             case PROTECTING -> "Включаем защиту";
-            case WAITING -> "Переподключение";
-            case BLOCKED -> "Интернет заблокирован";
+            case BLOCKED -> retrying ? "Переподключение" : "Трафик заблокирован";
+            case STOPPING -> "Отключение";
             case FAILED -> "Ошибка подключения";
-            case OFF -> "Отключён";
+            case OFF -> "Отключено";
         };
-        String detail = TunnelService.detail.isEmpty() ? switch (state) {
-            case STARTING -> "Устанавливаем VPN-соединение";
+        String detail = TunnelService.detail.isEmpty() || waitingToStart || state == TunnelService.State.STOPPING ? switch (state) {
+            case STARTING -> awaitingVpnPermission ? "Подтвердите подключение в Android" : "Устанавливаем VPN-соединение";
             case CONNECTED -> "Сервер ответил через VPN";
-            case PROTECTING -> "Android применяет маршруты блокировки.";
-            case WAITING -> "VPN подключится автоматически, когда сеть станет доступна.";
-            case BLOCKED -> "Kill Switch блокирует интернет до восстановления VPN.";
-            case FAILED -> "Не удалось запустить туннель.";
-            case OFF -> "Трафик идёт напрямую";
+            case RECONNECTING, WAITING -> "Ждём доступную сеть или ответ сервера";
+            case PROTECTING -> "Android применяет маршруты блокировки";
+            case BLOCKED -> "Kill Switch удерживает IPv4, IPv6 и DNS внутри VPN";
+            case STOPPING -> "Останавливаем туннель";
+            case FAILED -> "Не удалось запустить туннель";
+            case OFF -> "VPN сейчас выключен";
         } : TunnelService.detail;
-        heroView.addView(text(heading, 28, ON_HERO, true));
-        add(heroView, text(detail, 13, HERO_SUB, false), 4);
-        if (policy.killSwitch || TunnelService.systemAlwaysOn()) {
-            TextView system = text(TunnelService.systemProtection(), 12, HERO_SUB, false);
-            system.setOnClickListener(v -> openSystemVpnSettings());
-            add(heroView, system, 7);
+        int statusColor = switch (state) {
+            case CONNECTED -> success;
+            case FAILED, BLOCKED -> danger;
+            default -> ink;
+        };
+        boolean canStart = state == TunnelService.State.OFF || state == TunnelService.State.FAILED && TunnelService.activeServer == null
+            || state == TunnelService.State.BLOCKED && !retrying;
+        String action = canStart ? state == TunnelService.State.OFF ? "Подключить" : "Повторить"
+            : state == TunnelService.State.STOPPING ? "Отключаем…" : disconnectLabel();
+        Glyph glyph = switch (state) {
+            case CONNECTED -> Glyph.CHECK;
+            case FAILED, BLOCKED -> Glyph.ALERT;
+            case RECONNECTING, WAITING, PROTECTING -> Glyph.RETRY;
+            default -> Glyph.POWER;
+        };
+        var panel = column();
+        panel.setGravity(Gravity.CENTER_HORIZONTAL);
+        panel.setPadding(dp(16), dp(18), dp(16), dp(18));
+        panel.setBackground(background(card, 24, true));
+        var power = column();
+        power.setGravity(Gravity.CENTER_HORIZONTAL);
+        power.setPadding(dp(14), dp(4), dp(14), dp(10));
+        boolean enabled = !awaitingVpnPermission && state != TunnelService.State.STOPPING;
+        if (enabled) clickable(power, canStart ? this::connect : this::disconnect);
+        power.setEnabled(enabled);
+        power.setContentDescription(action);
+        power.addView(powerGlyph(glyph, state, moving || retrying), new LinearLayout.LayoutParams(dp(128), dp(128)));
+        TextView actionText = text(action, 16, canStart ? accent : muted, true);
+        actionText.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        power.addView(actionText);
+        panel.addView(power, new LinearLayout.LayoutParams(-1, -2));
+        TextView status = text(heading, 25, statusColor, true);
+        status.setGravity(Gravity.CENTER);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        add(panel, status, 4);
+        TextView subtitle = text(detail, 14, muted, false);
+        subtitle.setGravity(Gravity.CENTER);
+        add(panel, subtitle, 5);
+        if (canStart && state == TunnelService.State.BLOCKED) {
+            add(panel, button(disconnectLabel(), card, accent, this::disconnect), 10);
         }
-        if (state == TunnelService.State.BLOCKED) {
-            add(heroView, connectionActions("Повторить", LIME, 0xff211b32, this::connect), 14);
-            add(heroView, button(disconnectLabel(), 0xff392d53, ON_HERO, this::disconnect), 8);
-        } else {
-            boolean connected = state == TunnelService.State.CONNECTED || state == TunnelService.State.STARTING
-                || state == TunnelService.State.WAITING || state == TunnelService.State.PROTECTING;
-            add(heroView, connectionActions(connected ? state == TunnelService.State.CONNECTED || TunnelService.systemAlwaysOn() ? disconnectLabel() : "Отменить" :
-                "Подключить", connected ? 0xff392d53 : LIME, connected ? ON_HERO : 0xff211b32,
-                connected ? this::disconnect : this::connect), 14);
-        }
-        add(body, heroView, 14);
-        var serverCard = card(servers.isEmpty() ? "Серверы" : servers.get(selected).name(),
-            servers.isEmpty() ? "Серверы из подписки Lizercool" : "Выбранный сервер" + pingSummary(servers.get(selected)), card);
-        serverCard.setOnClickListener(v -> show("servers"));
-        add(body, serverCard, 14);
+        add(body, panel, 12);
+
+        Xray.Server server = servers.isEmpty() ? null : servers.get(selected);
+        LinearLayout serverPanel = row();
+        serverPanel.setPadding(dp(14), dp(8), dp(8), dp(8));
+        serverPanel.setBackground(background(card, 16, true));
+        var summary = column();
+        summary.setMinimumHeight(dp(48));
+        summary.setGravity(Gravity.CENTER_VERTICAL);
+        summary.addView(text(server == null ? "Выбрать сервер" : server.name(), 16, ink, true));
+        summary.addView(text(server == null ? "Серверы из подписки" : serverMeta(server) + pingSummary(server), 13, muted, false));
+        clickable(summary, () -> show("servers"));
+        serverPanel.addView(summary, new LinearLayout.LayoutParams(0, -2, 1));
+        Button quick = button(pingRun != null && !pingRun.all ? "Пинг…" : "Пинг", pale, accent, () -> startPing(false));
+        quick.setEnabled(canPing() && pingRun == null);
+        var quickLayout = new LinearLayout.LayoutParams(-2, -2);
+        quickLayout.leftMargin = dp(8);
+        serverPanel.addView(quick, quickLayout);
+        add(body, serverPanel, 12);
+
         List<String> zones = new ArrayList<>();
         for (var rule : policy.rules) {
-            if (rule.zone() && rule.enabled()) zones.add(rule.display() + " " + (rule.action() == RoutePolicy.Action.DIRECT ?
-                "напрямую" : "через VPN"));
+            if (rule.kind() == RoutePolicy.Kind.ZONE && rule.enabled()) {
+                zones.add(rule.display() + " " + rule.action().label.toLowerCase(Locale.ROOT).replace("vpn", "VPN"));
+            }
             if (zones.size() == 2) break;
         }
-        var routes = card("Маршруты", zones.isEmpty() ? policy.fallback.label : String.join(" · ", zones), card);
-        routes.setOnClickListener(v -> show("routes"));
-        add(body, routes, 12);
+        var routes = card("Маршрутизация", zones.isEmpty() ? policy.fallback.label : String.join(" · ", zones), card);
+        clickable(routes, () -> show("routes"));
+        add(body, routes, 10);
     }
 
-    private LinearLayout connectionActions(String label, int background, int foreground, Runnable action) {
-        LinearLayout actions = row();
-        actions.addView(button(label, background, foreground, action), new LinearLayout.LayoutParams(0, dp(48), 1));
-        String caption = pingRun != null && !pingRun.all ? "Пинг…" : "Пинг";
-        Button quick = button(caption, 0xff392d53, ON_HERO, () -> startPing(false));
-        quick.setEnabled(canPing() && pingRun == null);
-        var params = new LinearLayout.LayoutParams(-2, dp(48));
-        params.leftMargin = dp(8);
-        actions.addView(quick, params);
-        return actions;
+    private FrameLayout powerGlyph(Glyph glyph, TunnelService.State state, boolean moving) {
+        var frame = new FrameLayout(this);
+        frame.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        boolean connected = state == TunnelService.State.CONNECTED;
+        boolean failed = state == TunnelService.State.FAILED || state == TunnelService.State.BLOCKED;
+        int color = connected ? success : failed ? danger : accent;
+        frame.addView(new TunnelRing(color, moving), new FrameLayout.LayoutParams(-1, -1));
+        var disc = new FrameLayout(this);
+        disc.setBackground(background(connected ? liveSurface : pale, 56, false));
+        disc.addView(new VpnIcon(this, glyph, color), new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER));
+        frame.addView(disc, new FrameLayout.LayoutParams(dp(86), dp(86), Gravity.CENTER));
+        return frame;
     }
 
     private void buildServers() {
-        title("Серверы", "Доступны по ключу аккаунта.");
-        var key = card("Ключ доступа", account == null ? "Подключён один ключ" : account.description(), pale);
-        key.setOnClickListener(v -> show("account"));
-        add(body, key, 14);
+        title("Серверы", "Выберите, через какой сервер подключаться.");
+        var key = card("Ключ доступа", account == null ? "Один ключ для всех серверов" : account.description(), card);
+        clickable(key, () -> show("account"));
+        add(body, key, 12);
+
+        var automatic = column();
+        automatic.setPadding(dp(14), dp(12), dp(14), dp(12));
+        automatic.setBackground(background(pale, 18, false));
+        var autoHeading = row();
+        autoHeading.addView(new VpnIcon(this, Glyph.AUTO, accent), new LinearLayout.LayoutParams(dp(22), dp(22)));
+        TextView autoTitle = text("Автовыбор", 17, ink, true);
+        var autoTitleLayout = new LinearLayout.LayoutParams(0, -2, 1);
+        autoTitleLayout.leftMargin = dp(10);
+        autoHeading.addView(autoTitle, autoTitleLayout);
+        automatic.addView(autoHeading);
+        add(automatic, text("Проверим задержку через каждый сервер и выберем самый быстрый из ответивших.", 13, muted, false), 6);
+        autoServerButton = button("", primary, Color.WHITE, () -> {
+            if (pingRun != null && pingRun.automatic) { cancelPing(); renderPingProgress(); }
+            else startPing(true, true);
+        });
+        updateAutoServerButton();
+        add(automatic, autoServerButton, 8);
+        add(body, automatic, 12);
         serverPingButton = allPingButton();
-        add(body, serverPingButton, 12);
-        body.setPadding(dp(20), dp(14), dp(20), dp(4));
+        add(body, serverPingButton, 8);
+        if (busy) {
+            var loading = row();
+            var spinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
+            spinner.setIndeterminateTintList(ColorStateList.valueOf(accent));
+            loading.addView(spinner, new LinearLayout.LayoutParams(dp(20), dp(20)));
+            TextView loadingText = text("Обновляем список серверов…", 14, muted, false);
+            loadingText.setPadding(dp(8), 0, 0, 0);
+            loading.addView(loadingText, new LinearLayout.LayoutParams(0, -2, 1));
+            add(body, loading, 10);
+        } else if (servers.isEmpty()) {
+            add(body, card("Пока нет серверов", "Обновите список или проверьте подписку в личном кабинете.", card), 10);
+        } else {
+            add(body, text("Доступные серверы · " + servers.size(), 14, muted, true), 12);
+        }
+        body.setPadding(pageInset(), dp(14), pageInset(), dp(4));
         serverList.addHeaderView(body, null, false);
         LinearLayout footer = column();
-        footer.setPadding(dp(20), 0, dp(20), dp(16));
-        if (servers.isEmpty() && account != null && !account.active()) add(footer, button("Открыть личный кабинет", primary, Color.WHITE, this::openCabinet), 12);
-        add(footer, button("Обновить серверы", card, accent, this::refresh), 12);
+        footer.setPadding(pageInset(), 0, pageInset(), dp(16));
+        if (servers.isEmpty() && account != null && !account.active()) {
+            add(footer, button("Открыть личный кабинет", primary, Color.WHITE, this::openCabinet), 10);
+        }
+        Button refresh = button("Обновить серверы", card, accent, this::refresh);
+        refresh.setEnabled(!busy);
+        add(footer, refresh, 10);
         serverList.addFooterView(footer, null, false);
         serverList.setAdapter(new BaseAdapter() {
             @Override public int getCount() { return servers.size(); }
@@ -475,58 +705,92 @@ public final class MainActivity extends Activity {
             @Override public long getItemId(int position) { return position; }
             @Override public View getView(int position, View reusable, ViewGroup parent) {
                 ServerRow row = reusable instanceof ServerRow existing ? existing : new ServerRow();
-                row.bind(position);
+                row.bind(getItem(position));
                 return row;
             }
         });
         serverList.setOnItemClickListener((parent, view, position, id) -> {
             int chosen = position - serverList.getHeaderViewsCount();
-            if (chosen < 0 || chosen >= servers.size() || chosen == selected || busy) return;
-            selected = chosen;
-            saveSelected(cookie, servers.get(chosen).fingerprint());
-            renderPingProgress();
-            if (tunnelActive()) connect();
+            if (!canChooseServer() || chosen < 0 || chosen >= servers.size()) return;
+            if (pingRun != null && pingRun.automatic) cancelPing();
+            selectServer(chosen);
+            updateServerRows();
         });
+    }
+
+    private boolean canChooseServer() {
+        return !busy && !awaitingVpnPermission && !TunnelService.connectQueued() && !TunnelService.stopQueued()
+            && TunnelService.state != TunnelService.State.STOPPING;
+    }
+
+    private void selectServer(int chosen) {
+        if (chosen == selected) return;
+        selected = chosen;
+        Xray.Server server = servers.get(chosen);
+        saveSelected(cookie, server.fingerprint());
+        if (TunnelService.activeServer != null) startTunnel();
+    }
+
+    private String serverMeta(Xray.Server server) {
+        String transport = "raw".equals(server.transport()) || "tcp".equals(server.transport())
+            ? "TCP" : "grpc".equals(server.transport()) ? "gRPC" : "XHTTP";
+        String country = server.country();
+        return (country.isEmpty() ? "" : country + " · ") + "VLESS REALITY · " + transport;
     }
 
     private final class ServerRow extends LinearLayout {
         private final LinearLayout panel;
         private final TextView name;
         private final TextView description;
-        private int position;
-        private Boolean highlighted;
+        private final TextView status;
+        private Xray.Server server;
 
         ServerRow() {
             super(MainActivity.this);
             setOrientation(VERTICAL);
-            setPadding(dp(20), dp(6), dp(20), dp(4));
-            panel = column();
-            panel.setPadding(dp(14), dp(12), dp(14), dp(12));
+            setPadding(pageInset(), dp(4), pageInset(), dp(4));
+            setMinimumHeight(dp(64));
+            panel = row();
+            panel.setPadding(dp(12), dp(10), dp(12), dp(10));
+            var globe = new FrameLayout(MainActivity.this);
+            globe.setBackground(background(pale, 12, false));
+            globe.addView(new VpnIcon(MainActivity.this, Glyph.GLOBE, accent),
+                new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
+            panel.addView(globe, new LinearLayout.LayoutParams(dp(36), dp(36)));
+            var copy = column();
+            var copyLayout = new LinearLayout.LayoutParams(0, -2, 1);
+            copyLayout.leftMargin = dp(10);
+            panel.addView(copy, copyLayout);
             name = text("", 16, ink, true);
-            description = text("", 13, muted, false);
-            add(panel, name, 0);
-            add(panel, description, 4);
+            name.setMaxLines(2);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            description = text("", 12, muted, false);
+            status = text("", 12, muted, true);
+            copy.addView(name);
+            add(copy, description, 2);
+            add(copy, status, 4);
             addView(panel, new LayoutParams(-1, -2));
         }
 
-        void bind(int value) {
-            position = value;
-            Xray.Server server = servers.get(position);
-            name.setText(server.name());
+        void bind(Xray.Server value) {
+            server = value;
+            name.setText(value.name());
+            description.setText(serverMeta(value));
             updatePing();
         }
 
         void updatePing() {
-            if (position >= servers.size()) return;
-            Xray.Server server = servers.get(position);
-            boolean chosen = position == selected;
-            if (highlighted == null || highlighted != chosen) {
+            if (server == null || servers.isEmpty()) return;
+            boolean chosen = server.fingerprint().equals(servers.get(selected).fingerprint());
+            if (panel.getBackground() == null || isSelected() != chosen) {
                 panel.setBackground(background(chosen ? pale : card, 16, true));
-                highlighted = chosen;
+                setSelected(chosen);
             }
-            String status = server.transport().toUpperCase(java.util.Locale.ROOT) +
-                " · REALITY" + (chosen ? " · выбран" : "") + pingSummary(server);
-            if (!TextUtils.equals(description.getText(), status)) description.setText(status);
+            Integer delay = pingResults.get(server.fingerprint());
+            String availability = delay == null ? pingRun != null && pingRun.targets.contains(server) ? "Проверяем…" : "Пинг не измерен"
+                : delay > 0 ? getString(R.string.server_latency, delay) : pingLabel(delay);
+            status.setText(chosen ? getString(R.string.server_selected_status, availability) : availability);
+            status.setTextColor(delay != null && delay > 0 ? success : delay != null ? danger : chosen ? accent : muted);
         }
     }
 
@@ -556,90 +820,228 @@ public final class MainActivity extends Activity {
     }
 
     private void checkForUpdate(boolean manual) {
-        if (updateBusy) {
-            if (manual) updateMessage("Проверка или загрузка уже выполняется");
+        if (updateBusy || updatePhase == UpdatePhase.INSTALLING) {
+            if (manual) {
+                updateDismissed = false;
+                renderUpdateBanner();
+            }
+            return;
+        }
+        if (manual && (updatePhase == UpdatePhase.READY || updatePhase == UpdatePhase.INSTALL_ERROR) && updateOffer != null) {
+            updateDismissed = false;
+            renderUpdateBanner();
             return;
         }
         var preferences = getSharedPreferences("updates", MODE_PRIVATE);
-        long now = System.currentTimeMillis();
-        long last = preferences.getLong("last_check", 0);
-        if (!manual && last <= now && now - last < UPDATE_INTERVAL_MS) return;
-        preferences.edit().putLong("last_check", now).apply();
+        long elapsed = SystemClock.elapsedRealtime();
+        long last = preferences.getLong("last_successful_check", -1);
+        if (!updateSchedule.canCheck(manual, last, System.currentTimeMillis(), elapsed)) {
+            long remaining = updateSchedule.retryDelay(elapsed);
+            if (remaining > 0) {
+                updateMain.removeCallbacks(retryUpdate);
+                updateMain.postDelayed(retryUpdate, remaining);
+            }
+            return;
+        }
+        if (!manual && updatePhase != UpdatePhase.IDLE && updatePhase != UpdatePhase.AVAILABLE) return;
+        updateMain.removeCallbacks(retryUpdate);
         updateBusy = true;
+        if (manual) {
+            updateDismissed = false;
+            updateStatus = "Проверяем обновления на GitHub…";
+            renderUpdateBanner();
+        }
         String installed = versionName();
         boolean arm64 = Build.SUPPORTED_ABIS.length > 0 && "arm64-v8a".equals(Build.SUPPORTED_ABIS[0]);
         updateIo.execute(() -> {
             try {
                 GitHubUpdates.Release release = GitHubUpdates.latest(installed, arm64);
                 updateMain.post(() -> {
+                    preferences.edit().remove("last_check").putLong("last_successful_check", System.currentTimeMillis()).apply();
+                    updateSchedule.succeeded();
                     updateBusy = false;
-                    updateOffer = release;
-                    MainActivity activity = updateObserver.get();
-                    if (activity == null) return;
-                    if (release != null) activity.showUpdatePrompt();
-                    else if (manual) activity.updateMessage("Подходящих обновлений пока нет");
+                    if (release != null) {
+                        if (!release.equals(updateOffer)) updateDismissed = false;
+                        updateOffer = release;
+                        updatePhase = UpdatePhase.AVAILABLE;
+                        updateStatus = "";
+                    } else {
+                        updateOffer = null;
+                        updatePhase = UpdatePhase.IDLE;
+                        updateStatus = manual ? "Установлена актуальная версия" : "";
+                    }
+                    refreshUpdateView();
                 });
             } catch (Exception e) {
                 updateMain.post(() -> {
                     updateBusy = false;
-                    MainActivity activity = updateObserver.get();
-                    if (manual && activity != null) activity.updateMessage("Не удалось проверить обновления GitHub");
+                    updateSchedule.failed(SystemClock.elapsedRealtime());
+                    if (manual) updateStatus = "Не удалось проверить обновления GitHub";
+                    if (updateObserver.get() != null) {
+                        updateMain.postDelayed(retryUpdate, updateSchedule.retryDelay(SystemClock.elapsedRealtime()));
+                        refreshUpdateView();
+                    }
                 });
             }
         });
     }
 
-    private void showUpdatePrompt() {
-        if (isFinishing()) return;
-        if (updateReady) {
-            updateReady = false;
-            dialogBuilder().setTitle("Обновление загружено")
-                .setMessage("Подтверди установку в системном окне Android.")
-                .setNegativeButton("Позже", null)
-                .setPositiveButton("Установить", (dialog, which) -> {
-                    try {
-                        startActivity(UpdateApk.installer(this));
-                    } catch (android.content.ActivityNotFoundException | SecurityException e) {
-                        updateMessage("Android не открыл установку обновления");
-                    }
-                }).show();
-        } else if (updateOffer != null) {
-            GitHubUpdates.Release release = updateOffer;
-            updateOffer = null;
-            long megabytes = (release.size() + 1024 * 1024 - 1) / (1024 * 1024);
-            dialogBuilder().setTitle("Доступна версия " + release.version())
-                .setMessage("Скачать APK с GitHub · " + megabytes + " МБ")
-                .setNegativeButton("Позже", null)
-                .setPositiveButton("Скачать", (dialog, which) -> downloadUpdate(release)).show();
-        }
+    private static void refreshUpdateView() {
+        MainActivity activity = updateObserver.get();
+        if (activity != null) activity.renderUpdateBanner();
     }
 
-    private void downloadUpdate(GitHubUpdates.Release release) {
-        if (updateBusy) return;
+    private void renderUpdateBanner() {
+        if (updateBanner == null || isFinishing()) return;
+        updateBanner.removeAllViews();
+        updateProgress = null;
+        updateProgressLabel = null;
+        if (!updatesEnabled() || updateDismissed || (updatePhase == UpdatePhase.IDLE && updateStatus.isEmpty())) {
+            updateBanner.setVisibility(View.GONE);
+            return;
+        }
+
+        var panel = column();
+        panel.setBackground(background(pale, 16, false));
+        panel.setPadding(dp(12), dp(4), dp(8), dp(7));
+        var heading = row();
+        Glyph icon = switch (updatePhase) {
+            case INSTALLED -> Glyph.CHECK;
+            case DOWNLOAD_ERROR, INSTALL_ERROR -> Glyph.ALERT;
+            default -> Glyph.DOWNLOAD;
+        };
+        heading.addView(new VpnIcon(this, icon, accent), new LinearLayout.LayoutParams(dp(20), dp(20)));
+        var copy = column();
+        var copyLayout = new LinearLayout.LayoutParams(0, -2, 1);
+        copyLayout.leftMargin = dp(9);
+        heading.addView(copy, copyLayout);
+        String version = updateOffer == null ? "" : updateOffer.version();
+        String caption = updateBusy && !updateStatus.isEmpty() ? updateStatus : switch (updatePhase) {
+            case AVAILABLE -> "Доступна версия " + version;
+            case DOWNLOADING -> "Загрузка " + version;
+            case READY -> "Версия " + version + " готова к установке";
+            case INSTALLING -> "Ожидаем подтверждение Android";
+            case INSTALLED -> "Установлена версия " + versionName();
+            case DOWNLOAD_ERROR -> "Не удалось загрузить обновление";
+            case INSTALL_ERROR -> "Установка не завершена";
+            case IDLE -> updateStatus;
+        };
+        TextView title = text(caption, 14, ink, true);
+        title.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        copy.addView(title);
+        if (!updateBusy && !updateStatus.isEmpty() && updatePhase != UpdatePhase.IDLE) {
+            add(copy, text(updateStatus, 12, muted, false), 3);
+        }
+        heading.addView(iconButton(Glyph.CLOSE, "Скрыть уведомление об обновлении", () -> {
+            updateDismissed = true;
+            renderUpdateBanner();
+        }));
+        panel.addView(heading);
+        if (updatePhase == UpdatePhase.DOWNLOADING) {
+            updateProgressLabel = text("", 12, muted, false);
+            add(panel, updateProgressLabel, 0);
+            updateProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            updateProgress.setProgressTintList(ColorStateList.valueOf(accent));
+            updateProgress.setMax(100);
+            updateProgress.setContentDescription("Прогресс загрузки обновления");
+            add(panel, updateProgress, 4);
+            refreshDownloadProgress();
+        } else if (!updateBusy && updateOffer != null) {
+            switch (updatePhase) {
+                case AVAILABLE -> add(panel, button("Обновить", primary, Color.WHITE, this::downloadUpdate), 0);
+                case DOWNLOAD_ERROR -> add(panel, button("Скачать снова", primary, Color.WHITE, this::downloadUpdate), 0);
+                case READY, INSTALL_ERROR -> add(panel, button("Установить", primary, Color.WHITE, this::installUpdate), 0);
+                default -> { }
+            }
+        } else if (!updateBusy && updatePhase == UpdatePhase.INSTALL_ERROR) {
+            add(panel, button("Проверить обновления", primary, Color.WHITE, () -> checkForUpdate(true)), 0);
+        }
+        updateBanner.addView(panel, new LinearLayout.LayoutParams(-1, -2));
+        updateBanner.setVisibility(View.VISIBLE);
+    }
+
+    private void refreshDownloadProgress() {
+        if (updateProgress == null || updateProgressLabel == null) return;
+        updateProgress.setProgress(updatePercent);
+        updateProgressLabel.setText(updatePercent == 100 ? "Проверяем APK и подпись…" : updatePercent + "%");
+    }
+
+    private void downloadUpdate() {
+        if (updateBusy || updateOffer == null) return;
+        GitHubUpdates.Release release = updateOffer;
         updateBusy = true;
-        updateMessage("Обновление загружается");
+        updatePhase = UpdatePhase.DOWNLOADING;
+        updatePercent = 0;
+        updateStatus = "";
+        renderUpdateBanner();
         Context context = getApplicationContext();
         updateIo.execute(() -> {
             try {
-                UpdateApk.download(context, release);
-                updateMain.post(() -> {
-                    updateBusy = false;
-                    updateReady = true;
-                    MainActivity activity = updateObserver.get();
-                    if (activity != null) activity.showUpdatePrompt();
+                int[] published = {0};
+                UpdateApk.download(context, release, received -> {
+                    int percent = (int) (100 * received / release.size());
+                    if (percent <= published[0]) return;
+                    published[0] = percent;
+                    updateMain.post(() -> {
+                        updatePercent = percent;
+                        MainActivity activity = updateObserver.get();
+                        if (activity != null) activity.refreshDownloadProgress();
+                    });
                 });
-            } catch (Exception e) {
                 updateMain.post(() -> {
                     updateBusy = false;
-                    MainActivity activity = updateObserver.get();
-                    if (activity != null) activity.updateMessage("Не удалось загрузить или проверить APK");
+                    updatePhase = UpdatePhase.READY;
+                    updateStatus = "Подтвердите установку в окне Android.";
+                    refreshUpdateView();
+                });
+            } catch (Exception failure) {
+                updateMain.post(() -> {
+                    updateBusy = false;
+                    updatePhase = UpdatePhase.DOWNLOAD_ERROR;
+                    updateDismissed = false;
+                    updateStatus = "Проверьте соединение и повторите. Android установит только APK с подписью текущей версии.";
+                    refreshUpdateView();
                 });
             }
         });
     }
 
-    private void updateMessage(String value) {
-        Toast.makeText(this, value, Toast.LENGTH_SHORT).show();
+    private void installUpdate() {
+        if (updateOffer == null || updateBusy || updatePhase == UpdatePhase.INSTALLING) return;
+        var preferences = getSharedPreferences("updates", MODE_PRIVATE);
+        try {
+            if (!getPackageManager().canRequestPackageInstalls()) {
+                updateStatus = "Разрешите Lizercool установку приложений и вернитесь к этому экрану.";
+                renderUpdateBanner();
+                startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+                return;
+            }
+            if (!preferences.edit().putString("installing_version", updateOffer.version()).commit()) {
+                updateStatus = "Не удалось сохранить состояние установки. Повторите попытку.";
+                renderUpdateBanner();
+                return;
+            }
+            startActivityForResult(UpdateApk.installer(this), INSTALL_UPDATE);
+            updatePhase = UpdatePhase.INSTALLING;
+            updateStatus = "";
+        } catch (android.content.ActivityNotFoundException | SecurityException failure) {
+            preferences.edit().remove("installing_version").apply();
+            updatePhase = UpdatePhase.INSTALL_ERROR;
+            updateStatus = "Android не открыл установщик.";
+        }
+        renderUpdateBanner();
+    }
+
+    private boolean confirmInstalledUpdate() {
+        var preferences = getSharedPreferences("updates", MODE_PRIVATE);
+        String expected = preferences.getString("installing_version", "");
+        if (expected.isEmpty() || !expected.equals(versionName())) return false;
+        preferences.edit().remove("installing_version").apply();
+        updatePhase = UpdatePhase.INSTALLED;
+        updateOffer = null;
+        updateDismissed = false;
+        updateStatus = "";
+        return true;
     }
 
     private void buildSettings() {
@@ -663,7 +1065,7 @@ public final class MainActivity extends Activity {
 
     private void settingsEntry(String title, String detail, String target) {
         var entry = card(title, detail, card);
-        entry.setOnClickListener(view -> show(target));
+        clickable(entry, () -> show(target));
         add(body, entry, 12);
     }
 
@@ -703,9 +1105,17 @@ public final class MainActivity extends Activity {
     }
 
     private void updateAllPingButton(Button button) {
-        boolean running = pingRun != null && pingRun.all;
+        boolean running = pingRun != null && pingRun.all && !pingRun.automatic;
         button.setText(running ? "Пинг " + pingCompleted + " / " + pingRun.targets.size() + " · Отменить" : "Пинг всех серверов");
         button.setEnabled(running || (canPing() && pingRun == null));
+    }
+
+    private void updateAutoServerButton() {
+        if (autoServerButton == null) return;
+        boolean running = pingRun != null && pingRun.automatic;
+        autoServerButton.setEnabled(running || (canPing() && canChooseServer() && pingRun == null));
+        autoServerButton.setText(running ? "Проверка " + pingCompleted + " из " + pingRun.targets.size() + " · Отменить"
+            : "Выбрать автоматически");
     }
 
     private String pingSummary(Xray.Server server) {
@@ -715,10 +1125,12 @@ public final class MainActivity extends Activity {
 
     private boolean canPing() { return account != null && account.active() && !servers.isEmpty(); }
 
-    private void startPing(boolean all) {
-        if (pingRun != null || !canPing()) return;
+    private void startPing(boolean all) { startPing(all, false); }
+
+    private void startPing(boolean all, boolean automatic) {
+        if (pingRun != null || !canPing() || automatic && !canChooseServer()) return;
         List<Xray.Server> targets = all ? new ArrayList<>(servers) : Collections.singletonList(servers.get(selected));
-        pingRun = new PingRun(cookie, targets, all);
+        pingRun = new PingRun(cookie, targets, all, automatic);
         pingCompleted = 0;
         if (all) main.postDelayed(pingDeadline, PING_ALL_TIMEOUT_MS);
         for (var server : targets) pingResults.remove(server.fingerprint());
@@ -742,7 +1154,7 @@ public final class MainActivity extends Activity {
         }
         var network = TunnelService.upstreamNetwork();
         if (network == null) network = api.physicalNetwork();
-        ping.start(network, configs, tunnelActive(), delays -> {
+        ping.start(network, configs, tunnelActive(), account.lease().deadline(), delays -> {
             if (isDestroyed() || pingRun != run || !cookie.equals(run.session)) return;
             for (int delay : delays) {
                 Xray.Server tested = run.targets.get(pingCompleted++);
@@ -751,6 +1163,7 @@ public final class MainActivity extends Activity {
             if (pingCompleted == run.targets.size()) {
                 pingRun = null;
                 main.removeCallbacks(pingDeadline);
+                if (run.automatic) applyAutoSelection(run);
                 VpnLog.add(run.all ? VpnLog.Event.PING_ALL :
                     delays[0] > 0 ? VpnLog.Event.PING_OK : VpnLog.Event.PING_FAILED);
             } else {
@@ -760,6 +1173,24 @@ public final class MainActivity extends Activity {
                 renderPingProgress();
             }
         });
+    }
+
+    private void applyAutoSelection(PingRun run) {
+        // Refresh cancels the run if its server set changes. Only use measurements from this run.
+        var currentRun = new HashMap<String, Integer>();
+        for (var server : run.targets) {
+            Integer delay = pingResults.get(server.fingerprint());
+            if (delay != null) currentRun.put(server.fingerprint(), delay);
+        }
+        int best = Xray.fastestReachable(servers, currentRun, selected);
+        if (best >= 0 && canChooseServer()) {
+            selectServer(best);
+            Xray.Server server = servers.get(best);
+            Toast.makeText(this, "Выбран сервер «" + server.name() + "» · " + currentRun.get(server.fingerprint()) + " мс",
+                Toast.LENGTH_SHORT).show();
+        } else if (best < 0) {
+            Toast.makeText(this, "Серверы не ответили. Текущий выбор сохранён.", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void cancelPing() {
@@ -773,23 +1204,31 @@ public final class MainActivity extends Activity {
         for (int i = pingCompleted; i < pingRun.targets.size(); i++) {
             pingResults.put(pingRun.targets.get(i).fingerprint(), ProxyPingService.TIMEOUT);
         }
+        PingRun timedOut = pingRun;
         cancelPing();
-        Toast.makeText(this, "Лимит времени проверки достигнут", Toast.LENGTH_SHORT).show();
+        if (timedOut.automatic) applyAutoSelection(timedOut);
+        else Toast.makeText(this, "Лимит времени проверки достигнут", Toast.LENGTH_SHORT).show();
         renderPingProgress();
     }
 
     private void renderPingProgress() {
         if (serverList != null) {
-            updateAllPingButton(serverPingButton);
-            for (int i = 0; i < serverList.getChildCount(); i++) {
-                if (serverList.getChildAt(i) instanceof ServerRow row) row.updatePing();
-            }
+            updateServerRows();
             return;
         }
         int y = contentScroll.getScrollY();
         render();
         ScrollView rendered = contentScroll;
         rendered.post(() -> rendered.scrollTo(0, y));
+    }
+
+    private void updateServerRows() {
+        if (serverList == null) return;
+        if (serverPingButton != null) updateAllPingButton(serverPingButton);
+        updateAutoServerButton();
+        for (int i = 0; i < serverList.getChildCount(); i++) {
+            if (serverList.getChildAt(i) instanceof ServerRow row) row.updatePing();
+        }
     }
 
     private static String pingLabel(int delay) {
@@ -826,64 +1265,92 @@ public final class MainActivity extends Activity {
     }
 
     private void buildRoutes() {
-        title("Маршрутизация", "");
+        title("Маршрутизация", "Укажите, какой трафик пойдёт напрямую, а какой через VPN.");
+        var fallback = card("Остальной трафик", policy.fallback.label, pale);
+        clickable(fallback, () -> chooseRoute("Остальной трафик", policy.fallback,
+            action -> savePolicy(new RoutePolicy(policy.rules, action, policy.killSwitch))));
+        add(body, fallback, 14);
+
+        add(body, text("Правила", 21, ink, true), 18);
+        add(body, button("Добавить правило", primary, Color.WHITE, () -> editRule(-1)), 8);
+        if (policy.rules.isEmpty()) add(body, text("Все запросы идут по маршруту для остального трафика.", 14, muted, false), 10);
+        for (int i = 0; i < policy.rules.size(); i++) {
+            int index = i;
+            RoutePolicy.Rule rule = policy.rules.get(i);
+            var panel = column();
+            panel.setBackground(background(card, 16, true));
+            panel.setPadding(dp(12), dp(6), dp(12), dp(9));
+            var heading = row();
+            var copy = column();
+            copy.setGravity(Gravity.CENTER_VERTICAL);
+            copy.setMinimumHeight(dp(48));
+            copy.addView(text(rule.display(), 16, ink, true));
+            if (rule.kind() != RoutePolicy.Kind.LAN) copy.addView(text(rule.kind().label, 12, muted, false));
+            else copy.addView(text("Частные и link-local адреса IPv4 и IPv6", 12, muted, false));
+            clickable(copy, () -> editRule(index));
+            heading.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+            Switch enabled = toggle("Правило " + rule.display(), rule.enabled());
+            enabled.setOnCheckedChangeListener((v, checked) ->
+                updateRule(index, new RoutePolicy.Rule(rule.kind(), rule.value(), rule.action(), checked)));
+            heading.addView(enabled, new LinearLayout.LayoutParams(-2, -2));
+            panel.addView(heading);
+            var controls = row();
+            Button direction = button(rule.action().label, pale, accent, () ->
+                chooseRoute(rule.display(), rule.action(), action ->
+                    updateRule(index, new RoutePolicy.Rule(rule.kind(), rule.value(), action, rule.enabled()))));
+            direction.setContentDescription("Маршрут для " + rule.display() + " · " + rule.action().label);
+            controls.addView(direction, new LinearLayout.LayoutParams(0, -2, 1));
+            var editLayout = new LinearLayout.LayoutParams(0, -2, 1);
+            editLayout.leftMargin = dp(8);
+            controls.addView(button("Изменить", card, accent, () -> editRule(index)), editLayout);
+            add(panel, controls, 4);
+            add(body, panel, 8);
+        }
+        add(body, text("Сначала проверяется точный домен, затем самая длинная зона и самая точная IP-подсеть. "
+            + "Если имя сайта скрыто, ядро использует IP-правила и маршрут для остального трафика.", 13, muted, false), 10);
+
+        add(body, text("Защита при обрыве", 21, ink, true), 18);
         var killRow = row();
         killRow.setBackground(background(card, 16, true));
         killRow.setPadding(dp(14), dp(10), dp(12), dp(10));
         LinearLayout detail = column();
         detail.addView(text("Kill Switch", 16, ink, true));
-        add(detail, text("Блокирует интернет при сбое туннеля, пока работает служба VPN.", 13, muted, false), 3);
+        add(detail, text("При обрыве блокирует IPv4, IPv6 и DNS, пока Android держит туннель Lizercool.", 13, muted, false), 3);
         killRow.addView(detail, new LinearLayout.LayoutParams(0, -2, 1));
-        Switch toggle = new Switch(this);
-        toggle.setContentDescription("Kill Switch");
-        toggle.setChecked(policy.killSwitch);
-        toggle.setOnCheckedChangeListener((v, checked) -> savePolicy(new RoutePolicy(policy.rules, policy.fallback, checked, policy.lanDirect)));
-        killRow.addView(toggle);
-        add(body, killRow, 14);
+        Switch kill = toggle("Kill Switch", policy.killSwitch);
+        kill.setOnCheckedChangeListener((v, checked) -> savePolicy(new RoutePolicy(policy.rules, policy.fallback, checked)));
+        killRow.addView(kill);
+        add(body, killRow, 8);
         var android = card("Системная блокировка VPN", TunnelService.systemProtection(), card);
-        android.setOnClickListener(v -> openSystemVpnSettings());
-        add(body, android, 10);
-        var lan = new Switch(this);
-        lan.setText("Локальная сеть напрямую");
-        lan.setTextColor(ink);
-        lan.setPadding(dp(14), dp(10), dp(12), dp(10));
-        lan.setBackground(background(card, 16, true));
-        lan.setChecked(policy.lanDirect);
-        lan.setOnCheckedChangeListener((v, checked) -> savePolicy(new RoutePolicy(policy.rules, policy.fallback, policy.killSwitch, checked)));
-        add(body, lan, 12);
-        var fallback = card("Остальной трафик", policy.fallback.label, pale);
-        fallback.setOnClickListener(v -> dialogBuilder().setTitle("Остальной трафик")
-            .setSingleChoiceItems(new String[]{"Напрямую", "Через VPN"}, policy.fallback.ordinal(), (dialog, which) -> {
-                savePolicy(new RoutePolicy(policy.rules, RoutePolicy.Action.values()[which], policy.killSwitch, policy.lanDirect));
+        clickable(android, this::openSystemVpnSettings);
+        add(body, android, 8);
+    }
+
+    private Switch toggle(String label, boolean checked) {
+        Switch toggle = new Switch(this);
+        toggle.setMinWidth(dp(48));
+        toggle.setMinHeight(dp(48));
+        toggle.setContentDescription(label);
+        toggle.setThumbTintList(new ColorStateList(new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
+            new int[]{accent, muted}));
+        toggle.setChecked(checked);
+        return toggle;
+    }
+
+    private void chooseRoute(String name, RoutePolicy.Action selected, java.util.function.Consumer<RoutePolicy.Action> apply) {
+        dialogBuilder().setTitle(name).setSingleChoiceItems(new String[]{"Напрямую", "Через VPN"}, selected.ordinal(),
+            (dialog, index) -> {
                 dialog.dismiss();
-            }).setNegativeButton("Закрыть", null).show());
-        add(body, fallback, 12);
-        add(body, text("Правила", 21, ink, true), 13);
-        for (int i = 0; i < policy.rules.size(); i++) {
-            int index = i;
-            RoutePolicy.Rule rule = policy.rules.get(i);
-            var ruleView = row();
-            ruleView.setBackground(background(card, 16, true));
-            ruleView.setPadding(dp(12), dp(7), dp(9), dp(7));
-            LinearLayout copy = column();
-            copy.addView(text(rule.display(), 16, ink, true));
-            copy.addView(text(rule.zone() ? "Доменная зона" : "Конкретный сайт", 12, muted, false));
-            copy.setOnClickListener(v -> editRule(index));
-            ruleView.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
-            ruleView.addView(button(rule.action().label, pale, accent, () -> editRule(index)));
-            Switch enabled = new Switch(this);
-            enabled.setContentDescription("Правило " + rule.display());
-            enabled.setChecked(rule.enabled());
-            enabled.setOnCheckedChangeListener((v, checked) -> {
-                var updated = new ArrayList<>(policy.rules);
-                updated.set(index, new RoutePolicy.Rule(rule.zone(), rule.value(), rule.action(), checked));
-                savePolicy(new RoutePolicy(updated, policy.fallback, policy.killSwitch, policy.lanDirect));
-            });
-            ruleView.addView(enabled);
-            add(body, ruleView, 8);
-        }
-        add(body, text("Точный домен имеет приоритет. Для зон действует самое длинное совпадение. Если ядро видит только IP, применяется маршрут для остального трафика или правило локальной сети.", 12, muted, false), 12);
-        add(body, button("Добавить правило", primary, Color.WHITE, () -> editRule(-1)), 12);
+                RoutePolicy.Action route = RoutePolicy.Action.values()[index];
+                if (route != selected) apply.accept(route);
+            }).setNegativeButton("Закрыть", null).show();
+    }
+
+    private void updateRule(int index, RoutePolicy.Rule rule) {
+        var rules = new ArrayList<>(policy.rules);
+        if (index < 0) rules.add(rule);
+        else rules.set(index, rule);
+        savePolicy(new RoutePolicy(rules, policy.fallback, policy.killSwitch));
     }
 
     private AlertDialog.Builder dialogBuilder() {
@@ -905,34 +1372,74 @@ public final class MainActivity extends Activity {
         AlertDialog.Builder builder = dialogBuilder();
         Context context = builder.getContext();
         LinearLayout inner = column();
-        inner.setPadding(dp(22), dp(10), dp(22), 0);
-        RadioGroup type = options(context, "Доменная зона", "Конкретный сайт", old == null || old.zone());
+        inner.setPadding(dp(20), dp(8), dp(20), dp(8));
+        ScrollView scroll = new ScrollView(context);
+        scroll.addView(inner);
+        RoutePolicy.Kind[] kinds = RoutePolicy.Kind.values();
+        String[] labels = new String[kinds.length];
+        for (int i = 0; i < kinds.length; i++) labels[i] = kinds[i].label;
+        Spinner type = new Spinner(context, Spinner.MODE_DROPDOWN);
+        var adapter = new ArrayAdapter<>(context, android.R.layout.simple_spinner_dropdown_item, labels);
+        type.setAdapter(adapter);
+        type.setMinimumHeight(dp(48));
+        type.setContentDescription("Тип правила");
+        type.setSelection(old == null ? RoutePolicy.Kind.DOMAIN.ordinal() : old.kind().ordinal());
+        var fieldName = text("Адрес или зона", 13, muted, true);
+        EditText value = dialogInput(context, "");
+        value.setId(View.generateViewId());
+        fieldName.setLabelFor(value.getId());
+        if (old != null && old.kind() != RoutePolicy.Kind.LAN) value.setText(old.display());
+        var lane = text("Частные и link-local адреса IPv4 и IPv6.", 14, muted, false);
+        Runnable showInput = () -> {
+            RoutePolicy.Kind kind = kinds[type.getSelectedItemPosition()];
+            fieldName.setVisibility(kind == RoutePolicy.Kind.LAN ? View.GONE : View.VISIBLE);
+            value.setVisibility(kind == RoutePolicy.Kind.LAN ? View.GONE : View.VISIBLE);
+            lane.setVisibility(kind == RoutePolicy.Kind.LAN ? View.VISIBLE : View.GONE);
+            lane.setText("Частные и link-local адреса IPv4 и IPv6.");
+            lane.setTextColor(muted);
+            value.setHint(kind.example);
+            value.setError(null);
+        };
+        type.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent, View item, int index, long id) { showInput.run(); }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
+        });
         RadioGroup action = options(context, "Напрямую", "Через VPN", old == null || old.action() == RoutePolicy.Action.DIRECT);
-        int zone = type.getChildAt(0).getId();
         int direct = action.getChildAt(0).getId();
-        EditText value = dialogInput(context, old == null || old.zone() ? ".ru, .рф или .com" : "Например, example.com");
-        if (old != null) value.setText(old.display());
-        type.setOnCheckedChangeListener((group, id) -> value.setHint(id == zone ? ".ru, .рф или .com" : "Например, example.com"));
-        inner.addView(type);
-        add(inner, value, 8);
-        add(inner, action, 8);
+        inner.addView(text("Тип правила", 13, muted, true));
+        add(inner, type, 2);
+        add(inner, fieldName, 12);
+        add(inner, value, 2);
+        add(inner, lane, 8);
+        add(inner, text("Направление трафика", 13, muted, true), 14);
+        add(inner, action, 3);
+        showInput.run();
         builder.setTitle(old == null ? "Добавить правило" : "Изменить правило")
-            .setView(inner).setPositiveButton("Сохранить", null).setNegativeButton("Отмена", null);
+            .setView(scroll).setPositiveButton("Сохранить", null).setNegativeButton("Отмена", null);
         if (old != null) builder.setNeutralButton("Удалить", (d, w) -> {
             var next = new ArrayList<>(policy.rules);
             next.remove(position);
-            savePolicy(new RoutePolicy(next, policy.fallback, policy.killSwitch, policy.lanDirect));
+            savePolicy(new RoutePolicy(next, policy.fallback, policy.killSwitch));
         });
         var dialog = builder.create();
-        dialog.setOnShowListener(d -> dialog.getButton(-1).setOnClickListener(v -> {
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            RoutePolicy.Kind kind = kinds[type.getSelectedItemPosition()];
             try {
-                var rule = new RoutePolicy.Rule(type.getCheckedRadioButtonId() == zone, value.getText().toString(),
-                    action.getCheckedRadioButtonId() == direct ? RoutePolicy.Action.DIRECT : RoutePolicy.Action.VPN, old == null || old.enabled());
-                var rules = new ArrayList<>(policy.rules);
-                if (position < 0) rules.add(rule); else rules.set(position, rule);
-                savePolicy(new RoutePolicy(rules, policy.fallback, policy.killSwitch, policy.lanDirect));
+                var rule = new RoutePolicy.Rule(kind, value.getText().toString(),
+                    action.getCheckedRadioButtonId() == direct ? RoutePolicy.Action.DIRECT : RoutePolicy.Action.VPN,
+                    old == null || old.enabled());
+                updateRule(position, rule);
                 dialog.dismiss();
-            } catch (IllegalArgumentException failure) { value.setError(failure.getMessage()); }
+            } catch (IllegalArgumentException failure) {
+                if (kind == RoutePolicy.Kind.LAN) {
+                    lane.setText(failure.getMessage());
+                    lane.announceForAccessibility(failure.getMessage());
+                    lane.setTextColor(danger);
+                } else {
+                    value.requestFocus();
+                    value.setError(failure.getMessage());
+                }
+            }
         }));
         dialog.show();
     }
@@ -945,7 +1452,8 @@ public final class MainActivity extends Activity {
             button.setId(View.generateViewId());
             button.setText(label);
             button.setButtonTintList(ColorStateList.valueOf(accent));
-            group.addView(button);
+            button.setMinHeight(dp(48));
+            group.addView(button, new RadioGroup.LayoutParams(0, -2, 1));
         }
         group.check(group.getChildAt(chooseFirst ? 0 : 1).getId());
         return group;
@@ -956,14 +1464,16 @@ public final class MainActivity extends Activity {
     private void savePolicy(RoutePolicy updated) {
         policy = updated;
         store.policy(updated);
-        if (tunnelActive()) {
+        if (tunnelActive() && !TunnelService.stopQueued()) {
             startService(new Intent(this, TunnelService.class).setAction(TunnelService.CONFIGURE));
         }
         render();
     }
 
     private void connect() {
-        if (servers.isEmpty() || account == null || !account.active()) {
+        if (awaitingVpnPermission || TunnelService.connectQueued() || TunnelService.stopQueued()
+                || TunnelService.activeServer != null) return;
+        if (servers.isEmpty() || account == null || account.lease() == null) {
             page = "servers";
             message = "Сначала подключите активную подписку.";
             render();
@@ -972,22 +1482,48 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                 && !store.notificationPrompted()) {
             store.markNotificationPrompted();
+            awaitingVpnPermission = true;
+            render();
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATIONS_PERMISSION);
             return;
         }
-        Intent permission = VpnService.prepare(this);
-        if (permission != null) startActivityForResult(permission, VPN_PERMISSION);
-        else startTunnel();
+        try {
+            Intent permission = VpnService.prepare(this);
+            if (permission == null) startTunnel();
+            else {
+                awaitingVpnPermission = true;
+                render();
+                startActivityForResult(permission, VPN_PERMISSION);
+            }
+        } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+            awaitingVpnPermission = false;
+            message = "Android не открыл разрешение VPN.";
+            render();
+        }
     }
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
-        if (request == NOTIFICATIONS_PERMISSION) connect();
+        if (request == NOTIFICATIONS_PERMISSION) {
+            awaitingVpnPermission = false;
+            connect();
+        }
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == INSTALL_UPDATE) {
+            if (!confirmInstalledUpdate()) {
+                getSharedPreferences("updates", MODE_PRIVATE).edit().remove("installing_version").apply();
+                updatePhase = UpdatePhase.INSTALL_ERROR;
+                updateStatus = "Текущая версия осталась прежней. Можно повторить установку.";
+            }
+            updateDismissed = false;
+            renderUpdateBanner();
+            return;
+        }
         if (request != VPN_PERMISSION) return;
+        awaitingVpnPermission = false;
         if (result == RESULT_OK) {
             startTunnel();
         } else {
@@ -997,9 +1533,21 @@ public final class MainActivity extends Activity {
     }
 
     private void startTunnel() {
-        if (servers.isEmpty() || account == null || !account.active()) return;
-        TunnelService.request(servers.get(selected), policy, account.expiresAt(), cookie);
-        startForegroundService(new Intent(this, TunnelService.class).setAction(TunnelService.CONNECT));
+        if (servers.isEmpty() || account == null || account.lease() == null
+                || !TunnelService.request(servers.get(selected), policy, cookie)) {
+            if ("home".equals(page)) render();
+            return;
+        }
+        try {
+            startForegroundService(new Intent(this, TunnelService.class).setAction(TunnelService.CONNECT));
+        } catch (IllegalStateException | SecurityException unavailable) {
+            TunnelService.cancelUnsentConnect();
+            message = "Android не запустил VPN. Повторите попытку.";
+            render();
+            return;
+        }
+        if ("home".equals(page)) render();
+        else updateServerRows();
     }
 
     private void disconnect() {
@@ -1007,7 +1555,14 @@ public final class MainActivity extends Activity {
             openSystemVpnSettings();
             return;
         }
-        if (TunnelService.state != TunnelService.State.OFF) startService(new Intent(this, TunnelService.class).setAction(TunnelService.STOP));
+        if (!TunnelService.queueStop()) return;
+        try {
+            startService(new Intent(this, TunnelService.class).setAction(TunnelService.STOP));
+        } catch (IllegalStateException | SecurityException unavailable) {
+            TunnelService.cancelUnsentStop();
+            message = "Android не принял запрос на отключение.";
+        }
+        render();
     }
 
     private void acceptKey(String key) {
@@ -1087,13 +1642,13 @@ public final class MainActivity extends Activity {
             render();
             return;
         }
-        LizercoolApi.Account next = result.account();
-        if (next == null || (!next.blocked() && "unknown".equals(next.status()))) {
+        if (!result.hasConfirmedAccount(SystemClock.elapsedRealtime())) {
             render();
             return;
         }
+        LizercoolApi.Account next = result.account();
         Xray.Server active = TunnelService.activeServer;
-        Xray.Server prior = active != null ? active : servers.isEmpty() ? null : servers.get(selected);
+        Xray.Server prior = servers.isEmpty() ? active : servers.get(selected);
         account = next;
         List<Xray.Server> list = result.servers();
         if (list == null) list = servers.isEmpty() && active != null ? Collections.singletonList(active) : servers;
@@ -1122,7 +1677,7 @@ public final class MainActivity extends Activity {
     private boolean tunnelActive() {
         return TunnelService.state == TunnelService.State.STARTING || TunnelService.state == TunnelService.State.CONNECTED
             || TunnelService.state == TunnelService.State.BLOCKED || TunnelService.state == TunnelService.State.WAITING
-            || TunnelService.state == TunnelService.State.PROTECTING;
+            || TunnelService.state == TunnelService.State.PROTECTING || TunnelService.state == TunnelService.State.RECONNECTING;
     }
 
     private void failureMessage(String notice) {
@@ -1175,35 +1730,59 @@ public final class MainActivity extends Activity {
         pingResults.clear();
     }
 
-    private final class Radar extends View {
+    private final class TunnelRing extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final TunnelService.State state;
+        private final int color;
+        private final boolean moving;
+        private ValueAnimator spin;
+        private float phase;
 
-        Radar(TunnelService.State state) { super(MainActivity.this); this.state = state; }
+        TunnelRing(int color, boolean moving) {
+            super(MainActivity.this);
+            this.color = color;
+            this.moving = moving;
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        @Override public void onVisibilityAggregated(boolean visible) {
+            super.onVisibilityAggregated(visible);
+            if (!visible) stopMotion();
+            else if (moving && spin == null && motionEnabled()) {
+                spin = ValueAnimator.ofFloat(0, 360);
+                spin.setInterpolator(new LinearInterpolator());
+                spin.setDuration(1400);
+                spin.setRepeatCount(ValueAnimator.INFINITE);
+                spin.addUpdateListener(animation -> {
+                    phase = (SystemClock.uptimeMillis() % 1400) * (360f / 1400);
+                    invalidate();
+                });
+                spin.start();
+            }
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            stopMotion();
+            super.onDetachedFromWindow();
+        }
+
+        private void stopMotion() {
+            if (spin != null) {
+                spin.cancel();
+                spin = null;
+            }
+        }
+
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            float x = getWidth() / 2f, y = getHeight() / 2f;
-            int color = state == TunnelService.State.CONNECTED ? LIME :
-                state == TunnelService.State.BLOCKED || state == TunnelService.State.FAILED ? 0xffe9aac4 : 0xffa78ced;
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(dp(1));
-            paint.setColor(color);
-            for (int i = 0; i < 7; i++) {
-                paint.setAlpha(144 - 15 * i);
-                canvas.drawCircle(x, y, dp(27 + 15 * i), paint);
-            }
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(color);
-            canvas.drawCircle(x + dp(71), y - dp(28), dp(2.5f), paint);
-            canvas.drawCircle(x - dp(62), y + dp(20), dp(2), paint);
-            paint.setColor(0xff3b2e57);
-            canvas.drawCircle(x, y, dp(27), paint);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setColor(ON_HERO);
+            float x = getWidth() / 2f, y = getHeight() / 2f, radius = dp(52);
+            paint.setColor(border);
             paint.setStrokeWidth(dp(2));
-            paint.setStrokeCap(Paint.Cap.ROUND);
-            canvas.drawArc(x - dp(11), y - dp(10), x + dp(11), y + dp(12), -50, 280, false, paint);
-            canvas.drawLine(x, y - dp(13), x, y, paint);
+            canvas.drawCircle(x, y, radius, paint);
+            paint.setColor(color);
+            paint.setStrokeWidth(dp(2.5f));
+            canvas.drawArc(x - radius, y - radius, x + radius, y + radius,
+                moving ? phase - 90 : -90, moving ? 100 : 360, false, paint);
         }
     }
 }

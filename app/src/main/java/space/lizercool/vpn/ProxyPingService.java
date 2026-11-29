@@ -13,6 +13,7 @@ import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.os.RemoteException;
+import android.os.SystemClock;
 
 import java.io.IOException;
 import java.net.SocketTimeoutException;
@@ -44,22 +45,23 @@ public final class ProxyPingService extends VpnService {
     static final String DELAYS = "delays";
     static final String NETWORK = "network";
     static final String PROTECT = "protect";
+    static final String DEADLINE = "deadline";
     static final int MAX_GROUP_SIZE = 4;
     static final int MAX_GROUP_CHARS = 250_000;
     private static final ExecutorService worker = Executors.newSingleThreadExecutor();
     private static final ExecutorService requests = Executors.newFixedThreadPool(MAX_GROUP_SIZE);
     private static boolean protectorRegistered;
-    private record Upstream(ProxyPingService service, Network network, boolean protect) {}
+    private record Upstream(ProxyPingService service, Network network, boolean protect, ProxyGet.Cancellation cancellation) {}
     private static volatile Upstream upstream;
     private static final libXray.DialerController PROTECTOR = fd -> {
         Upstream current = upstream;
-        if (current == null) return false;
+        if (current == null || current.cancellation.cancelled()) return false;
         try {
             if (current.protect && !current.service.protect((int) fd)) return false;
             try (var socket = ParcelFileDescriptor.fromFd((int) fd)) {
                 current.network.bindSocket(socket.getFileDescriptor());
             }
-            return true;
+            return upstream == current && !current.cancellation.cancelled();
         } catch (IOException | RuntimeException unavailable) {
             return false;
         }
@@ -85,7 +87,8 @@ public final class ProxyPingService extends VpnService {
         var outbounds = request.getStringArrayList(OUTBOUNDS);
         Network network = request.getParcelable(NETWORK);
         boolean protect = request.getBoolean(PROTECT);
-        var cancellation = new ProxyGet.Cancellation();
+        long deadline = request.getLong(DEADLINE);
+        var cancellation = new ProxyGet.Cancellation(() -> SystemClock.elapsedRealtime() < deadline);
         Future<?> work = worker.submit(() -> {
             int[] delays = measure(outbounds, network, protect, cancellation);
             main.post(() -> {
@@ -116,14 +119,14 @@ public final class ProxyPingService extends VpnService {
         if (input == null || input.size() > MAX_GROUP_SIZE) return new int[0];
         var delays = new int[input.size()];
         Arrays.fill(delays, ERROR);
-        if (input.isEmpty() || input.stream().mapToLong(String::length).sum() > MAX_GROUP_CHARS) return delays;
+        if (cancellation.cancelled() || input.isEmpty() || input.stream().mapToLong(String::length).sum() > MAX_GROUP_CHARS) return delays;
         var link = network == null ? null : getSystemService(ConnectivityManager.class).getLinkProperties(network);
         if (link == null) {
             Arrays.fill(delays, NO_NETWORK);
             return delays;
         }
         try {
-            upstream = new Upstream(this, network, protect);
+            upstream = new Upstream(this, network, protect, cancellation);
             if (!protectorRegistered) {
                 LibXray.registerDialerController(PROTECTOR);
                 protectorRegistered = true;

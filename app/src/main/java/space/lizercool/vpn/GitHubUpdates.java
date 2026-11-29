@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.function.LongConsumer;
 import java.util.regex.Pattern;
 
 final class GitHubUpdates {
@@ -36,7 +37,7 @@ final class GitHubUpdates {
             if (status != 200) throw new IOException("GitHub release request failed");
             try (InputStream input = connection.getInputStream()) {
                 ByteArrayOutputStream data = new ByteArrayOutputStream();
-                copy(input, data, MAX_METADATA_BYTES);
+                copy(input, data, MAX_METADATA_BYTES, null);
                 return select(new JSONObject(new String(data.toByteArray(), StandardCharsets.UTF_8)),
                     installed, preferArm64);
             }
@@ -85,19 +86,15 @@ final class GitHubUpdates {
         return null;
     }
 
-    static void download(Release release, OutputStream output) throws IOException {
+    static void download(Release release, OutputStream output, LongConsumer progress) throws IOException {
         URL url = new URL(release.url());
         for (int redirects = 0; redirects <= 3; redirects++) {
             HttpURLConnection connection = connect(url, "application/octet-stream");
             try {
                 int status = connection.getResponseCode();
                 if (status == 200) {
-                    MessageDigest digest = sha256();
-                    try (InputStream body = new DigestInputStream(connection.getInputStream(), digest)) {
-                        long size = copy(body, output, release.size());
-                        if (size != release.size() || !release.digest().equals(hex(digest.digest()))) {
-                            throw new IOException("APK size or digest does not match the release");
-                        }
+                    try (InputStream body = connection.getInputStream()) {
+                        verifyDownload(body, output, release, progress);
                     }
                     return;
                 }
@@ -113,6 +110,15 @@ final class GitHubUpdates {
             }
         }
         throw new IOException("Too many APK download redirects");
+    }
+
+    static void verifyDownload(InputStream input, OutputStream output, Release release, LongConsumer progress)
+            throws IOException {
+        MessageDigest digest = sha256();
+        long size = copy(new DigestInputStream(input, digest), output, release.size(), progress);
+        if (size != release.size() || !release.digest().equals(hex(digest.digest()))) {
+            throw new IOException("APK size or digest does not match the release");
+        }
     }
 
     static boolean trustedAssetRedirect(URL url) {
@@ -134,7 +140,7 @@ final class GitHubUpdates {
         return connection;
     }
 
-    private static long copy(InputStream input, OutputStream output, long limit) throws IOException {
+    private static long copy(InputStream input, OutputStream output, long limit, LongConsumer progress) throws IOException {
         byte[] buffer = new byte[32 * 1024];
         long size = 0;
         long start = System.nanoTime();
@@ -144,6 +150,7 @@ final class GitHubUpdates {
                 throw new IOException("Response exceeded size or time limit");
             }
             output.write(buffer, 0, count);
+            if (progress != null) progress.accept(size);
         }
         return size;
     }

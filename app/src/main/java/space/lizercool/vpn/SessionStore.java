@@ -11,6 +11,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.util.UUID;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import javax.crypto.Cipher;
 import javax.crypto.AEADBadTagException;
@@ -25,6 +27,7 @@ final class SessionStore {
     private static final Object SESSION_LOCK = new Object();
     private static final Object PROTECTION_LOCK = new Object();
     private static final Object DEVICE_LOCK = new Object();
+    private static final Set<String> revokedSessions = ConcurrentHashMap.newKeySet();
     private static boolean protectionWriteFailed;
     private static boolean previousProtection;
     private static boolean deviceWriteFailed;
@@ -87,6 +90,7 @@ final class SessionStore {
             cipher.init(Cipher.DECRYPT_MODE, key(false), new GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)));
             String cookie = new String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), StandardCharsets.UTF_8);
             if (!LizercoolApi.validSessionCookie(cookie)) throw new IllegalArgumentException("Invalid stored session");
+            if (revokedSessions.contains(cookie)) return new Session("", false);
             return new Session(cookie, false);
         } catch (MissingSessionKey | KeyPermanentlyInvalidatedException | AEADBadTagException | IllegalArgumentException damaged) {
             prefs.edit().remove("session").remove("selectedServer").commit();
@@ -95,6 +99,8 @@ final class SessionStore {
             return new Session("", true);
         }
     }
+
+    void recognizeRevokedSession(String cookie) { revokedSessions.add(cookie); }
 
     boolean clearSession(String expected) {
         synchronized (SESSION_LOCK) {

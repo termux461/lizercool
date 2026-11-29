@@ -11,6 +11,7 @@ import java.util.Locale;
 final class VpnLog {
     enum Event {
         STARTING("Подключение VPN"), CONNECTED("Сервер VPN ответил"),
+        RECONNECTING("Переподключение VPN"), STOPPING("Отключение VPN"),
         PROTECTING("Android применяет маршруты блокировки"),
         WAITING("Ожидание доступной сети"), BLOCKED("Kill Switch блокирует трафик"),
         FAILED("Ошибка подключения"), STOPPED("Туннель отключён"),

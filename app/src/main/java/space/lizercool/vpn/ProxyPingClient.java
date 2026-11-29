@@ -24,14 +24,20 @@ final class ProxyPingClient {
 
     ProxyPingClient(Context context) { this.context = context; }
 
-    void start(Network network, ArrayList<String> outbounds, boolean protect, Consumer<int[]> result) {
+    void start(Network network, ArrayList<String> outbounds, boolean protect, long deadline, Consumer<int[]> result) {
         if (pending != null) return;
         var data = new Bundle();
         data.putParcelable(ProxyPingService.NETWORK, network);
         data.putStringArrayList(ProxyPingService.OUTBOUNDS, outbounds);
         data.putBoolean(ProxyPingService.PROTECT, protect);
+        data.putLong(ProxyPingService.DEADLINE, deadline);
         var request = new Request(data, outbounds.size(), result);
         pending = request;
+        long remaining = deadline - android.os.SystemClock.elapsedRealtime();
+        if (remaining <= 0) {
+            main.post(() -> request.fail(ProxyPingService.TIMEOUT));
+            return;
+        }
         if (outbounds.stream().mapToLong(String::length).sum() > ProxyPingService.MAX_GROUP_CHARS) {
             main.post(() -> request.fail(ProxyPingService.ERROR));
             return;
@@ -43,7 +49,7 @@ final class ProxyPingClient {
         try {
             request.bindingAttempted = true;
             if (context.bindService(new Intent(context, ProxyPingService.class), request, Context.BIND_AUTO_CREATE)) {
-                main.postDelayed(request.timeout, 32_000);
+                main.postDelayed(request.timeout, Math.min(32_000, remaining));
                 return;
             }
         } catch (RuntimeException unavailable) {
