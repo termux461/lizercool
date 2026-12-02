@@ -51,6 +51,7 @@ public final class UpdateAudit {
             .put("prerelease", false).put("assets", new JSONArray().put(arm64).put(universal));
         GitHubUpdates.Release selected = GitHubUpdates.select(release, "0.1.9", true);
         require(selected != null && selected.url().endsWith("-arm64-v8a.apk"), "ARM64 select");
+        checkCachedRelease(selected, GitHubUpdates.select(release, "0.1.9", false));
         require(GitHubUpdates.select(release, "0.1.9", false).url().endsWith("-universal.apk"), "universal select");
         require(GitHubUpdates.select(release, "0.1.15", true) == null, "same version");
         require(GitHubUpdates.select(release, "0.1.16", true) == null, "downgrade");
@@ -121,10 +122,34 @@ public final class UpdateAudit {
         require(schedule.retryDelay(elapsed + 30_000) == 60_000, "backoff increases");
         responses.put(API, new Response(404, new byte[0], null));
         require(GitHubUpdates.latest("0.1.9", true) == null, "successful check with no update");
-        schedule.succeeded();
-        require(!schedule.canCheck(false, now, now + 60_000, elapsed + 60_000), "success sets cooldown");
+        long savedCheck = schedule.succeeded(now, false);
+        require(savedCheck == now && !new UpdateSchedule().canCheck(false, savedCheck, now + 60_000, elapsed + 60_000),
+            "success without an offer sets a persistent cooldown");
         require(schedule.canCheck(true, now, now + 60_000, elapsed + 60_000), "manual bypasses cooldown");
         require(schedule.canCheck(false, now, now + 86_400_000, elapsed + 86_400_000), "cooldown expires");
+        long savedOffer = schedule.succeeded(now, true);
+        require(!schedule.canCheck(false, savedOffer, now + 60_000, elapsed + 60_000), "in-memory offer coalesces checks");
+        require(new UpdateSchedule().canCheck(false, savedOffer, now + 60_000, elapsed + 60_000),
+            "discover the offer again after process death");
+    }
+
+    private static void checkCachedRelease(GitHubUpdates.Release arm64, GitHubUpdates.Release universal) throws Exception {
+        var saved = new JSONObject(arm64.metadata().toString());
+        require(arm64.equals(GitHubUpdates.fromCache(saved, "0.1.9", true)), "recover completed ARM64 update after restart");
+        require(universal.equals(GitHubUpdates.fromCache(universal.metadata(), "0.1.9", false)), "recover completed universal update");
+        require(GitHubUpdates.fromCache(saved, "0.1.9", false) == null, "do not reuse an incompatible APK");
+        require(GitHubUpdates.fromCache(saved, arm64.version(), true) == null, "do not offer the installed update again");
+        saved.put("url", "https://example.invalid/update.apk");
+        require(GitHubUpdates.fromCache(saved, "0.1.9", true) == null, "reject cached metadata for a foreign asset");
+        saved.put("url", arm64.url()).put("digest", "invalid");
+        require(GitHubUpdates.fromCache(saved, "0.1.9", true) == null, "require a valid cached digest");
+        GitHubUpdates.verifyCached(new ByteArrayInputStream(BODY), arm64);
+        for (byte[] invalid : new byte[][]{new byte[BODY.length], Arrays.copyOf(BODY, BODY.length - 1)}) {
+            try {
+                GitHubUpdates.verifyCached(new ByteArrayInputStream(invalid), arm64);
+                throw new AssertionError("An altered or incomplete cached file cannot resume at install");
+            } catch (IOException expected) { }
+        }
     }
 
     private static JSONObject asset(String abi, String digest) {

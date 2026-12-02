@@ -24,11 +24,13 @@ final class ProxyPingClient {
 
     ProxyPingClient(Context context) { this.context = context; }
 
-    void start(Network network, ArrayList<String> outbounds, boolean protect, long deadline, Consumer<int[]> result) {
+    void start(Network network, ArrayList<String> outbounds, PingEndpoint endpoint, boolean protect, long deadline,
+               Consumer<int[]> result) {
         if (pending != null) return;
         var data = new Bundle();
         data.putParcelable(ProxyPingService.NETWORK, network);
         data.putStringArrayList(ProxyPingService.OUTBOUNDS, outbounds);
+        data.putString(ProxyPingService.ENDPOINT, endpoint.name());
         data.putBoolean(ProxyPingService.PROTECT, protect);
         data.putLong(ProxyPingService.DEADLINE, deadline);
         var request = new Request(data, outbounds.size(), result);

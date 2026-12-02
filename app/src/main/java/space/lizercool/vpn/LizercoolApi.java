@@ -32,7 +32,7 @@ final class LizercoolApi {
     private final String userAgent;
     private final BooleanSupplier requirePhysicalNetwork;
 
-    record Account(String status, String subscriptionUrl, boolean blocked, AccessLease lease) {
+    record Account(String status, String subscriptionUrl, boolean blocked, AccessLease lease, Instant expiresAt) {
         boolean active() { return lease != null && activeAt(SystemClock.elapsedRealtime()); }
         boolean activeAt(long now) {
             return !blocked && "active".equals(status) && !subscriptionUrl.isEmpty() && lease != null && lease.validAt(now);
@@ -151,30 +151,35 @@ final class LizercoolApi {
 
     static Account parseAccount(JSONObject profile, Instant httpDate, long startedAt) {
         String status = clean(profile, "subscription_status");
-        if (!clean(profile, "blocked_reason").isEmpty()) return new Account(status, "", true, null);
+        Instant expiresAt = subscriptionExpiry(profile);
+        if (!clean(profile, "blocked_reason").isEmpty()) return new Account(status, "", true, null, expiresAt);
         if ("expired".equals(status) || "inactive".equals(status) || "limited".equals(status) || "pending".equals(status)) {
-            return new Account(status, "", false, null);
+            return new Account(status, "", false, null, expiresAt);
         }
-        if ("active".equals(status)) {
+        if ("active".equals(status) && expiresAt != null) {
             try {
-                Instant expiresAt = OffsetDateTime.parse(clean(profile, "expires_at")).toInstant();
                 Instant serverTime = profile.has("server_time")
                     ? OffsetDateTime.parse(clean(profile, "server_time")).toInstant() : httpDate;
                 Instant leaseExpiry = profile.has("lease_expires_at")
                     ? OffsetDateTime.parse(clean(profile, "lease_expires_at")).toInstant() : null;
-                if (serverTime == null) return new Account("unknown", "", false, null);
-                if (!expiresAt.isAfter(serverTime)) return new Account("expired", "", false, null);
+                if (serverTime == null) return new Account("unknown", "", false, null, null);
+                if (!expiresAt.isAfter(serverTime)) return new Account("expired", "", false, null, expiresAt);
                 if (leaseExpiry != null && !leaseExpiry.isAfter(serverTime)) {
-                    return new Account("lease_expired", "", false, null);
+                    return new Account("lease_expired", "", false, null, expiresAt);
                 }
                 URL link = trustedSubscription(clean(profile, "subscription_url"));
                 return new Account(status, link.toExternalForm(), false,
-                    AccessLease.fromServer(startedAt, serverTime, expiresAt, leaseExpiry));
+                    AccessLease.fromServer(startedAt, serverTime, expiresAt, leaseExpiry), expiresAt);
             } catch (DateTimeParseException | IOException ignored) {
                 // Incomplete data must not revoke a previously authenticated subscription.
             }
         }
-        return new Account("unknown", "", false, null);
+        return new Account("unknown", "", false, null, null);
+    }
+
+    private static Instant subscriptionExpiry(JSONObject profile) {
+        try { return OffsetDateTime.parse(clean(profile, "expires_at")).toInstant(); }
+        catch (DateTimeParseException unavailable) { return null; }
     }
 
     void logout(String cookie) throws Exception {

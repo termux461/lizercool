@@ -21,17 +21,25 @@ import java.util.Locale;
 import libXray.LibXray;
 
 final class Xray {
+    static final int MAX_SERVERS = 128;
     static final String TUN_DNS = "10.77.0.2";
     static final String TUN_DNS6 = "fd77::2";
     private static final String RESOLVER = "1.1.1.1";
     static final String VPN_DNS = "https://" + RESOLVER + "/dns-query";
-    static final String PROBE_HOST = "cp.cloudflare.com";
-    static final String PROBE_URL = "https://" + PROBE_HOST + "/generate_204";
+    static final String PROBE_HOST = PingEndpoint.CLOUDFLARE.host;
+    static final String PROBE_URL = PingEndpoint.CLOUDFLARE.url();
 
     record Server(String name, String transport, JSONObject outbound, String fingerprint, String countryCode) {
         String country() {
             return countryCode.isEmpty() ? "" : new Locale("", countryCode).getDisplayCountry(new Locale("ru"));
         }
+    }
+
+    static int serverIndex(List<Server> servers, String fingerprint) {
+        for (int i = 0; i < servers.size(); i++) {
+            if (servers.get(i).fingerprint().equals(fingerprint)) return i;
+        }
+        return -1;
     }
 
     static int fastestReachable(List<Server> servers, java.util.Map<String, Integer> delays, int selected) {
@@ -107,21 +115,21 @@ final class Xray {
             for (int i = 0; i < outbounds.length(); i++) {
                 JSONObject outbound = outbounds.getJSONObject(i);
                 if (jsonString(outbound, "protocol").isEmpty()) throw new JSONException("Missing outbound protocol");
-                boolean full = servers.size() == 128;
+                boolean full = servers.size() == MAX_SERVERS;
                 if (full && (retainFingerprint.isEmpty() || configurations.contains(retainFingerprint))) continue;
                 Server server = readOutbound(outbound, remarks, servers.size() + 1);
                 if (server == null) {
-                    if (!retainFingerprint.isEmpty() && incompleteVless(outbound)) incomplete = true;
+                    if (incompleteVless(outbound)) incomplete = true;
                     continue;
                 }
                 if (full && !retainFingerprint.equals(server.fingerprint())) continue;
                 if (configurations.add(server.fingerprint())) {
-                    if (full) servers.set(127, server);
+                    if (full) servers.set(MAX_SERVERS - 1, server);
                     else servers.add(server);
                 }
             }
         }
-        if (incomplete && !configurations.contains(retainFingerprint)) {
+        if (incomplete && (servers.isEmpty() || (!retainFingerprint.isEmpty() && !configurations.contains(retainFingerprint)))) {
             throw new SubscriptionFormat("Remnawave вернул неполные данные серверов.");
         }
         if (servers.isEmpty()) throw noServers();
@@ -430,7 +438,7 @@ final class Xray {
 
     static String probeUser(int index) { return "probe-" + index + "@local"; }
 
-    static JSONObject proxyProbeConfig(List<JSONObject> servers, int port, String password, String target, int targetPort, PeerLookup lookup)
+    static JSONObject proxyProbeConfig(List<JSONObject> servers, int port, String password, PingEndpoint endpoint, PeerLookup lookup)
             throws JSONException {
         var accounts = new JSONArray();
         var rules = new JSONArray();
@@ -446,7 +454,7 @@ final class Xray {
             String tag = "probe-" + i;
             accounts.put(new JSONObject().put("user", user).put("pass", password));
             outbounds.put(outbound.put("tag", tag));
-            rules.put(probeRoute(user, target, targetPort, tag));
+            rules.put(probeRoute(user, endpoint.host, 443, tag));
         }
         return new JSONObject().put("inbounds", new JSONArray().put(probeInbound(port, accounts)))
             .put("outbounds", outbounds).put("routing", new JSONObject().put("rules", rules))

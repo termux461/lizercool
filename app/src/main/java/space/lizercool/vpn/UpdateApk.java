@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -26,13 +27,59 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.function.LongConsumer;
 
+import org.json.JSONException;
+import org.json.JSONObject;
+
 /** Exposes one verified APK by a temporary read grant to the Android installer. */
 public final class UpdateApk extends ContentProvider {
     private static final String APK = "lizercool-update.apk";
     private static final String MIME = "application/vnd.android.package-archive";
+    private static final String READY = "ready_update";
 
     private static Uri uri(Context context) {
         return Uri.parse("content://" + context.getPackageName() + ".update/" + APK);
+    }
+
+    static boolean isDownloaded(Context context, GitHubUpdates.Release release) {
+        File file = new File(context.getCacheDir(), APK);
+        return file.length() == release.size() && file.isFile();
+    }
+
+    static boolean hasCachedUpdate(SharedPreferences preferences) { return preferences.contains(READY); }
+
+    static void forget(SharedPreferences preferences) { preferences.edit().remove(READY).apply(); }
+
+    static GitHubUpdates.Release restore(Context context, SharedPreferences preferences, String installed, boolean arm64) {
+        String metadata = preferences.getString(READY, "");
+        if (metadata.isEmpty()) return null;
+        try {
+            var release = GitHubUpdates.fromCache(new JSONObject(metadata), installed, arm64);
+            if (release != null && reuse(context, release)) return release;
+        } catch (JSONException invalid) {
+            // Invalid metadata is discarded. Release discovery can still proceed.
+        }
+        forget(preferences);
+        return null;
+    }
+
+    static boolean reuse(Context context, GitHubUpdates.Release release) {
+        if (!isDownloaded(context, release)) return false;
+        File apk = new File(context.getCacheDir(), APK);
+        try (var input = Files.newInputStream(apk.toPath())) {
+            GitHubUpdates.verifyCached(input, release);
+            verify(context, release, apk);
+            return true;
+        } catch (IOException unavailable) {
+            return false;
+        }
+    }
+
+    static void remember(SharedPreferences preferences, GitHubUpdates.Release release) {
+        try {
+            preferences.edit().putString(READY, release.metadata().toString()).apply();
+        } catch (JSONException invalid) {
+            throw new IllegalStateException("Unable to serialize APK metadata", invalid);
+        }
     }
 
     static Intent installer(Context context) {

@@ -31,7 +31,7 @@ if [[ ! -f "$aar" ]]; then "$android_dir/tools/fetch-xray.sh"; fi
 unzip -p "$aar" classes.jar > "$work/libxray.jar"
 src="$android_dir/app/src/main/java/space/lizercool/vpn"
 cp="$test_json:$work/libxray.jar"
-javac --release 17 -encoding UTF-8 -cp "$cp" -d "$work" "$src/RoutePolicy.java" "$src/Xray.java" "$android_dir/tests/SubscriptionAudit.java"
+javac --release 17 -encoding UTF-8 -cp "$cp" -d "$work" "$src/RoutePolicy.java" "$src/Xray.java" "$src/ServerFavorites.java" "$src/PingEndpoint.java" "$android_dir/tests/SubscriptionAudit.java"
 java -cp "$work:$cp" space.lizercool.vpn.SubscriptionAudit "$@"
 javac --release 17 -encoding UTF-8 -cp "$test_json" -d "$work" \
   "$src/GitHubUpdates.java" "$src/UpdateSchedule.java" "$android_dir/tests/UpdateAudit.java"

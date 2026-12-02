@@ -51,9 +51,10 @@ final class NetworkHandoff<N> {
             if (best == null || priority(candidate) > priority(best)) best = candidate;
         }
         if (best == null) {
-            if (bestCooling != null) return new Decision<>(Action.DEFER, bestCooling.path, earliestRetry - now);
+            // The last bound network can disappear while every alternate is cooling down.
             running = null;
             promotion = null;
+            if (bestCooling != null) return new Decision<>(Action.DEFER, bestCooling.path, earliestRetry - now);
             return new Decision<>(Action.WAIT, null, 0);
         }
 

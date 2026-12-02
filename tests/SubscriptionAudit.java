@@ -50,6 +50,8 @@ public final class SubscriptionAudit {
             check(failure.emptyList, "An explicitly empty list confirms removal");
         }
 
+        expectRejected("{\"outbounds\":[{\"protocol\":\"vless\"}]}", false);
+
         var raw = server("tcp", true);
         var grpc = server("grpc", false);
         var xhttp = server("xhttp", false);
@@ -94,6 +96,22 @@ public final class SubscriptionAudit {
         var renamed = Xray.parseServers(new JSONObject().put("remarks", "Новый заголовок")
             .put("outbounds", new JSONArray().put(xhttp)).toString()).get(0);
         check(renamed.fingerprint().equals(results.get(2).fingerprint()), "Rename must not change connection identity");
+        var refreshed = Xray.parseServers(docs.toString());
+        check(Xray.serverIndex(refreshed, results.get(2).fingerprint()) == 2
+            && Xray.serverIndex(Arrays.asList(renamed), results.get(2).fingerprint()) == 0
+            && Xray.serverIndex(refreshed, "missing") == -1, "Rows identify servers across fresh JSON and renames");
+        var favorites = new ServerFavorites(java.util.Set.of(), false).toggled(results.get(2)).toggled(results.get(0));
+        var pinned = favorites.displayOrder(results);
+        check(pinned.equals(Arrays.asList(results.get(0), results.get(2), results.get(1))),
+            "Pin favorites in subscription order without moving the underlying selection");
+        check(favorites.autoCandidates(results).equals(results), "Favorites do not limit auto-selection by default");
+        var limitedAuto = new ServerFavorites(favorites.fingerprints(), true);
+        check(limitedAuto.autoCandidates(results).equals(pinned.subList(0, 2)),
+            "Only favorite servers may be probed when the filter is enabled");
+        check(limitedAuto.autoCandidates(Arrays.asList(renamed)).equals(Arrays.asList(renamed)),
+            "Renaming a server does not remove its favorite marker");
+        check(limitedAuto.toggled(results.get(0)).toggled(results.get(2)).autoCandidates(results).isEmpty(),
+            "Removing all favorites must not fall back to other servers");
         check(!renamed.fingerprint().equals(results.get(1).fingerprint()), "Different transports must remain distinct");
         var longList = new JSONArray();
         for (int i = 0; i < 128; i++) {
@@ -154,25 +172,34 @@ public final class SubscriptionAudit {
                 && "vpn".equals(localRules.getJSONObject(1).getString("outboundTag")), "DNS is handled before direct rules");
             if (args.length == 1) Files.writeString(Path.of(args[0], "config-" + i + ".json"), config.toString());
         }
-        var probe = Xray.proxyProbeConfig(results.stream().map(Xray.Server::outbound).toList(),
-            18080, "test-credential", "cp.cloudflare.com", 443, dualStack);
-        var proxy = probe.getJSONArray("inbounds").getJSONObject(0);
-        check(proxy.getString("listen").equals("127.0.0.1"), "Probe binds only to loopback");
-        var accounts = proxy.getJSONObject("settings").getJSONArray("accounts");
-        var probeOutbounds = probe.getJSONArray("outbounds");
-        var probeRules = probe.getJSONObject("routing").getJSONArray("rules");
-        check(accounts.length() == results.size() && probeRules.length() == results.size(), "One probe per server");
-        check(probeOutbounds.getJSONObject(0).getString("protocol").equals("blackhole"), "Block unmatched routes");
-        for (int i = 0; i < results.size(); i++) {
-            check(accounts.getJSONObject(i).getString("pass").equals("test-credential"), "Probe proxy requires authentication");
-            var rule = probeRules.getJSONObject(i);
-            check(rule.getJSONArray("user").getString(0).equals(accounts.getJSONObject(i).getString("user")),
-                "One authenticated request route per server");
-            check(rule.getString("outboundTag").equals(probeOutbounds.getJSONObject(i + 1).getString("tag"))
-                && rule.getJSONArray("domain").getString(0).equals("full:cp.cloudflare.com") && rule.getInt("port") == 443,
-                "Probe uses the selected VLESS outbound and the Cloudflare target");
-            checkIpv4Preference(probeOutbounds.getJSONObject(i + 1).getJSONObject("streamSettings"));
-            check(results.get(i).outbound().getString("tag").equals("vpn"), "Probing keeps the tunnel config unchanged");
+        check(PingEndpoint.CLOUDFLARE.url().equals("https://cp.cloudflare.com/generate_204")
+            && PingEndpoint.GOOGLE.url().equals("https://www.google.com/generate_204")
+            && PingEndpoint.fromId("https://example.org/generate_204") == null,
+            "Only the two built-in HTTPS endpoints may be selected");
+        for (PingEndpoint endpoint : PingEndpoint.values()) {
+            var probe = Xray.proxyProbeConfig(results.stream().map(Xray.Server::outbound).toList(),
+                18080, "test-credential", endpoint, dualStack);
+            var proxy = probe.getJSONArray("inbounds").getJSONObject(0);
+            check(proxy.getString("listen").equals("127.0.0.1"), "Probe binds only to loopback");
+            var accounts = proxy.getJSONObject("settings").getJSONArray("accounts");
+            var probeOutbounds = probe.getJSONArray("outbounds");
+            var probeRules = probe.getJSONObject("routing").getJSONArray("rules");
+            check(accounts.length() == results.size() && probeRules.length() == results.size(), "One probe per server");
+            check(probeOutbounds.getJSONObject(0).getString("protocol").equals("blackhole"), "Block unmatched routes");
+            for (int i = 0; i < results.size(); i++) {
+                check(accounts.getJSONObject(i).getString("pass").equals("test-credential"), "Probe proxy requires authentication");
+                var rule = probeRules.getJSONObject(i);
+                check(rule.getJSONArray("user").getString(0).equals(accounts.getJSONObject(i).getString("user")),
+                    "One authenticated request route per server");
+                check(rule.getString("outboundTag").equals(probeOutbounds.getJSONObject(i + 1).getString("tag"))
+                    && rule.getJSONArray("domain").getString(0).equals("full:" + endpoint.host) && rule.getInt("port") == 443,
+                    "Probe uses the selected VLESS outbound and the configured 204 target");
+                checkIpv4Preference(probeOutbounds.getJSONObject(i + 1).getJSONObject("streamSettings"));
+                check(results.get(i).outbound().getString("tag").equals("vpn"), "Probing keeps the tunnel config unchanged");
+            }
+            if (args.length == 1 && endpoint == PingEndpoint.CLOUDFLARE) {
+                Files.writeString(Path.of(args[0], "probe.json"), probe.toString());
+            }
         }
         check(!results.get(0).outbound().getJSONObject("streamSettings").has("sockopt"), "DNS preference never modifies the subscription");
         var ipv6Only = Xray.resolveServer(results.get(0).outbound(), host -> new InetAddress[]{ipv6});
@@ -184,7 +211,6 @@ public final class SubscriptionAudit {
         fixed.getJSONObject("streamSettings").getJSONObject("sockopt").put("domainStrategy", "UseIPv6");
         check(Xray.resolveServer(fixed, dualStack).outbound().getJSONObject("streamSettings").getJSONObject("sockopt")
             .getString("domainStrategy").equals("UseIPv6"), "Preserve a transport's explicit IP strategy");
-        if (args.length == 1) Files.writeString(Path.of(args[0], "probe.json"), probe.toString());
         System.out.println("Xray JSON audit passed for Remnawave templates and local routing.");
     }
 
@@ -233,6 +259,14 @@ public final class SubscriptionAudit {
         check(generated.length() == 12 && "vpn".equals(generated.getJSONObject(11).getString("outboundTag")),
             "Ignore disabled rules and retain fallback");
         check(RoutePolicy.fromJson(policy.toJson()).rules.equals(policy.rules), "New rule types round-trip");
+        check(new RoutePolicy.Rule(zone, "。рф。", direct, true).value().equals("xn--p1ai"),
+            "Accept a single trailing root separator in an IDN");
+        for (String value : Arrays.asList(".com..", ".рф。。", "example.org..")) {
+            try {
+                new RoutePolicy.Rule(zone, value, direct, true);
+                throw new AssertionError("Accepted a malformed domain with two trailing separators");
+            } catch (IllegalArgumentException expected) { }
+        }
 
         RoutePolicy defaults = RoutePolicy.defaults();
         check(defaults.killSwitch && defaults.fallback == vpn && defaults.rules.size() == 4
@@ -279,7 +313,7 @@ public final class SubscriptionAudit {
             var server = Xray.parseServers(subscription.toString()).get(0);
 
             var vpn = Xray.config(Xray.resolveServer(server.outbound(), lookup), policy, 17, 18081, "fixture");
-            var ping = Xray.proxyProbeConfig(Arrays.asList(server.outbound()), 18080, "fixture", Xray.PROBE_HOST, 443, lookup);
+            var ping = Xray.proxyProbeConfig(Arrays.asList(server.outbound()), 18080, "fixture", PingEndpoint.CLOUDFLARE, lookup);
             checkPreparedDownload(vpn, 0, name, downloadHost);
             checkPreparedDownload(ping, 1, name, downloadHost);
             if (fixtures != null) {

@@ -10,11 +10,11 @@ import android.view.View;
 // Each instance is created in Java with its glyph and semantic color.
 @SuppressLint("ViewConstructor")
 final class VpnIcon extends View {
-    enum Glyph { SHIELD, SERVERS, ROUTES, SETTINGS, POWER, CHECK, RETRY, ALERT, DOWNLOAD, CLOSE, SUN, MOON, GLOBE, AUTO }
+    enum Glyph { SHIELD, SERVERS, ROUTES, SETTINGS, POWER, CHECK, RETRY, ALERT, DOWNLOAD, CLOSE, SUN, MOON, GLOBE, AUTO, STAR, STAR_FILLED }
 
     private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path();
-    private final Glyph glyph;
+    private Glyph glyph;
 
     VpnIcon(Context context, Glyph glyph, int color) {
         super(context);
@@ -25,6 +25,12 @@ final class VpnIcon extends View {
         line.setStrokeCap(Paint.Cap.ROUND);
         line.setStrokeJoin(Paint.Join.ROUND);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+    }
+
+    void setGlyph(Glyph value) {
+        if (glyph == value) return;
+        glyph = value;
+        invalidate();
     }
 
     @Override protected void onDraw(Canvas canvas) {
@@ -114,6 +120,23 @@ final class VpnIcon extends View {
                 lines(canvas, 3.5f, 12, 20.5f, 12);
             }
             case AUTO -> lines(canvas, 13, 3, 6, 13, 11, 13, 10, 21, 18, 10, 13, 10, 13, 3);
+            case STAR, STAR_FILLED -> {
+                path.reset();
+                path.moveTo(12, 3);
+                path.lineTo(14.8f, 8.7f);
+                path.lineTo(21, 9.6f);
+                path.lineTo(16.5f, 14);
+                path.lineTo(17.6f, 20.3f);
+                path.lineTo(12, 17.3f);
+                path.lineTo(6.4f, 20.3f);
+                path.lineTo(7.5f, 14);
+                path.lineTo(3, 9.6f);
+                path.lineTo(9.2f, 8.7f);
+                path.close();
+                if (glyph == Glyph.STAR_FILLED) line.setStyle(Paint.Style.FILL_AND_STROKE);
+                canvas.drawPath(path, line);
+                line.setStyle(Paint.Style.STROKE);
+            }
         }
         canvas.restore();
     }
