@@ -200,6 +200,7 @@ final class LizercoolApi {
                 c.setRequestProperty("x-hwid", device);
                 c.setRequestProperty("x-device-os", "Android");
                 c.setRequestProperty("x-ver-os", Build.VERSION.RELEASE);
+                c.setRequestProperty("x-device-model", Build.MODEL);
                 int status = c.getResponseCode();
                 checkSubscriptionAccess(status, c::getHeaderField);
                 if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {

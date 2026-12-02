@@ -9,10 +9,12 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
+import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.RouteInfo;
 import android.net.Uri;
 import android.net.VpnService;
 import android.os.Build;
@@ -44,6 +46,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 import libXray.LibXray;
 
@@ -97,6 +100,7 @@ public final class TunnelService extends VpnService {
     private static final long SUBSCRIPTION_RETRY_MS = 5_000;
     private static final long ROUTE_CONFIRM_TIMEOUT_MS = 3_000;
     private static final String NODE_UNAVAILABLE = "Сервер не ответил на проверку через VPN";
+    private static final String OFFLINE = "Нет доступной сети · ждём восстановления связи";
     private static final String VPN4 = "10.77.0.1";
     private static final String VPN6 = "fd77::1";
     private static final InetAddress tunnelDns6 = numericAddress(Xray.TUN_DNS6);
@@ -221,6 +225,7 @@ public final class TunnelService extends VpnService {
     private long peerDnsGeneration;
     private ScheduledFuture<?> healthTimer;
     private ScheduledFuture<?> subscriptionTimer;
+    private boolean subscriptionChecking;
     private LizercoolApi api;
     private boolean authorized;
     private long connectionGeneration;
@@ -257,6 +262,11 @@ public final class TunnelService extends VpnService {
             execute(() -> {
                 PhysicalLink link = links.get(network);
                 if (link == null) return;
+                if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                        && (link.capabilities == null
+                            || !link.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))) {
+                    handoff.networkValidated(network);
+                }
                 link.capabilities = capabilities;
                 queueNetworkChange();
             });
@@ -373,7 +383,7 @@ public final class TunnelService extends VpnService {
                 try { ensureTun(NO_UPSTREAM); }
                 catch (IOException | RuntimeException unavailable) { VpnLog.add(VpnLog.Event.PROTECTION_FAILED); }
             }
-            verifySubscription();
+            reconcile();
         } else if (CHECK_EXPIRY.equals(action)) {
             if (current != null && alarm != null && alarm.equals(expiryToken)) checkExpiry();
             else if (firstCommand && current == null) restoreProtection();
@@ -394,6 +404,7 @@ public final class TunnelService extends VpnService {
             current = new Request(current.server, current.fingerprint, next, current.lease, current.session);
             if (!authorized) {
                 waitForNetwork("Проверяем подписку и выбранный сервер");
+                reconcile();
                 return;
             }
             if (!next.rules.equals(before.rules) || next.fallback != before.fallback) {
@@ -411,7 +422,7 @@ public final class TunnelService extends VpnService {
     }
 
     private void verifySubscription() {
-        if (disposed || current == null || stopQueued) return;
+        if (disposed || current == null || stopQueued || subscriptionChecking) return;
         if (current.lease != null && !current.lease.validAt(SystemClock.elapsedRealtime())) {
             accessLost(EXPIRED);
             return;
@@ -419,9 +430,11 @@ public final class TunnelService extends VpnService {
         long generation = connectionGeneration;
         String session = current.session;
         String fingerprint = current.fingerprint;
+        subscriptionChecking = true;
         SubscriptionCheck.request(api, store, session, fingerprint, false, result -> {
             execute(() -> {
                 if (disposed || connectionGeneration != generation || current == null || stopQueued) return;
+                subscriptionChecking = false;
                 applySubscription(session, fingerprint, result, true);
             });
             MAIN.post(() -> {
@@ -468,12 +481,13 @@ public final class TunnelService extends VpnService {
         }
         if (!serviceCheck) return;
         cancel(subscriptionTimer);
-        subscriptionTimer = schedule(this::verifySubscription,
+        subscriptionTimer = schedule(this::reconcileSubscription,
             confirmed != null ? SUBSCRIPTION_INTERVAL_MS : SUBSCRIPTION_RETRY_MS);
         if (!authorized) {
             if (confirmed == null) {
                 String reason = result.notice().isEmpty() ? "Не удалось подтвердить подписку" : result.notice();
                 waitForNetwork(reason + " · Повторим проверку автоматически");
+                reconcile();
                 return;
             }
             authorized = true;
@@ -621,18 +635,23 @@ public final class TunnelService extends VpnService {
     }
 
     private void queueNetworkChange() {
-        if (disposed || current == null || !authorized || networkChange != null) return;
+        if (disposed || current == null || networkChange != null) return;
         networkChange = schedule(() -> {
             networkChange = null;
             reconcile();
         }, 120);
     }
 
+    private void reconcileSubscription() {
+        subscriptionTimer = null;
+        reconcile();
+    }
+
     private void reconcile() {
         cancel(retry);
         retry = null;
-        if (disposed || current == null || !authorized || stopQueued) return;
-        if (!current.lease.validAt(SystemClock.elapsedRealtime())) {
+        if (disposed || current == null || stopQueued) return;
+        if (current.lease != null && !current.lease.validAt(SystemClock.elapsedRealtime())) {
             accessLost(EXPIRED);
             return;
         }
@@ -648,27 +667,43 @@ public final class TunnelService extends VpnService {
             }
             boolean preferred = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                 || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
-            var path = new NetworkHandoff.Path<>(entry.getKey(), bootstrapDns(properties), properties.getInterfaceName());
+            var addresses = properties.getLinkAddresses().stream()
+                .map(LinkAddress::toString).collect(Collectors.toSet());
+            if (addresses.isEmpty()) continue;
+            var defaultRoutes = properties.getRoutes().stream().filter(RouteInfo::isDefaultRoute)
+                .map(RouteInfo::toString).collect(Collectors.toSet());
+            var path = new NetworkHandoff.Path<>(entry.getKey(), bootstrapDns(properties),
+                properties.getInterfaceName(), addresses, defaultRoutes);
             candidates.add(new NetworkHandoff.Candidate<>(path,
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED), preferred));
+        }
+        if (candidates.isEmpty()) {
+            cancel(subscriptionTimer);
+            subscriptionTimer = null;
+        } else if (subscriptionTimer == null && !subscriptionChecking) {
+            if (!authorized) publishConnecting("Проверяем подписку и выбранный сервер");
+            verifySubscription();
         }
         var previouslyRunning = handoff.running();
         var decision = handoff.decide(candidates, SystemClock.elapsedRealtime());
         switch (decision.action()) {
-            case WAIT -> waitForNetwork();
+            case WAIT -> waitForNetwork(OFFLINE);
             case START -> startCore(decision.path());
             case DEFER -> {
                 if (previouslyRunning != null && handoff.running() == null) waitForNetwork();
                 if (current != null) retry = schedule(this::reconcile, decision.delayMs());
             }
-            default -> { }
+            default -> {
+                if (!authorized && candidates.isEmpty()) waitForNetwork(OFFLINE);
+            }
         }
         var running = handoff.running();
         boolean preferredRunning = state == State.CONNECTED && candidates.stream().anyMatch(candidate ->
             candidate.preferred() && candidate.validated() && candidate.path().equals(running));
         if (preferredRunning) {
             releaseCellular();
-        } else if (!cellularRequested && cellularDelay == null && current != null) {
+        } else if (!cellularRequested && cellularDelay == null && current != null
+                && (authorized || candidates.isEmpty())) {
             // Android normally brings mobile up itself. Only request it after a short grace period.
             cellularDelay = schedule(this::requestCellular, 1_200);
         }
@@ -863,14 +898,22 @@ public final class TunnelService extends VpnService {
             return;
         }
         healthIo.execute(() -> {
-            boolean success;
-            try {
-                ProxyGet.measure(probe.port, Xray.probeUser(0), probe.password, new URL(Xray.PROBE_URL), probe.cancellation);
-                success = true;
-            } catch (Exception | LinkageError failure) { success = false; }
-            boolean ready = success;
+            boolean ready = probeEndpoints(probe);
             execute(() -> finishHealth(probe, ready));
         });
+    }
+
+    private boolean probeEndpoints(Health probe) {
+        for (PingEndpoint endpoint : PingEndpoint.values()) {
+            if (probe.cancellation.cancelled()) return false;
+            try {
+                ProxyGet.measure(probe.port, Xray.probeUser(0), probe.password, new URL(endpoint.url()), probe.cancellation);
+                return true;
+            } catch (Exception | LinkageError unavailable) {
+                // An unavailable check endpoint does not establish that the VPN node is down.
+            }
+        }
+        return false;
     }
 
     private void finishHealth(Health probe, boolean ready) {
@@ -901,6 +944,11 @@ public final class TunnelService extends VpnService {
         VpnLog.add(VpnLog.Event.RETRY);
         handoff.failed(path, SystemClock.elapsedRealtime());
         reconnecting = true;
+        PhysicalLink link = links.get(path.network());
+        if (NODE_UNAVAILABLE.equals(reason) && (link == null || link.capabilities == null
+                || !link.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))) {
+            reason = "Интернет недоступен на текущей сети · повторим подключение";
+        }
         waitForNetwork(reason);
         if (current != null) retry = schedule(this::reconcile, 0);
     }
@@ -1051,6 +1099,7 @@ public final class TunnelService extends VpnService {
         cancel(retry);
         cancel(subscriptionTimer);
         subscriptionTimer = null;
+        subscriptionChecking = false;
         networkChange = retry = null;
         releaseCellular();
         handoff.stop();

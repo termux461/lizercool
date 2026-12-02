@@ -3,11 +3,13 @@ package space.lizercool.vpn;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Selects the physical network and times retries for one VPN connection. */
 final class NetworkHandoff<N> {
     enum Action { IDLE, WAIT, KEEP, DEFER, START }
-    record Path<N>(N network, List<String> dnsServers, String interfaceName) {}
+    record Path<N>(N network, List<String> dnsServers, String interfaceName,
+                   Set<String> addresses, Set<String> defaultRoutes) {}
     record Candidate<N>(Path<N> path, boolean validated, boolean preferred) {}
     record Decision<N>(Action action, Path<N> path, long delayMs) {}
     private record Retry(int failures, int dnsOffset, long until) {}
@@ -32,6 +34,10 @@ final class NetworkHandoff<N> {
     }
 
     Path<N> running() { return running; }
+
+    void networkValidated(N network) {
+        failed.keySet().removeIf(path -> path.network.equals(network));
+    }
 
     Decision<N> decide(List<Candidate<N>> candidates, long now) {
         if (!active) return new Decision<>(Action.IDLE, null, 0);
