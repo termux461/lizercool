@@ -11,6 +11,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -78,13 +79,13 @@ final class RoutePolicy {
 
     private static final int FORMAT = 2;
     private static final List<String> LEGACY_RU_ZONES = List.of("ru", "su", "xn--p1ai");
-    // V2Fly domain-list-community, tld-ru and selected service domains outside those zones.
-    private static final List<String> RU_DOMAINS = List.of("domain:moscow", "domain:ru", "domain:su", "domain:tatar",
-        "domain:xn--80adxhks", "domain:xn--80asehdb", "domain:xn--80aswg", "domain:xn--c1avg",
-        "domain:xn--d1acj3b", "domain:xn--p1acf", "domain:xn--p1ai",
-        "domain:yandex.net", "domain:yastatic.net", "domain:yastat.net",
-        "domain:wbstatic.net", "domain:wbcontent.net", "domain:ozonusercontent.com", "domain:rustore.team",
-        "domain:userapi.com", "domain:cdn-vk.net", "domain:vkuseraudio.net", "domain:vkuservideo.net", "domain:avito.st");
+    // V2Fly domain-list-community, tld-ru and service domains outside those zones.
+    private static final List<String> RU_ZONES = List.of("moscow", "ru", "su", "tatar",
+        "xn--80adxhks", "xn--80asehdb", "xn--80aswg", "xn--c1avg", "xn--d1acj3b", "xn--p1acf", "xn--p1ai");
+    private static final List<String> RU_DOMAINS = Stream.concat(RU_ZONES.stream(),
+        Arrays.stream(Service.values()).flatMap(service -> service.domains.stream())
+            .filter(domain -> !RU_ZONES.contains(domain.substring(domain.lastIndexOf('.') + 1))))
+        .distinct().map(domain -> "domain:" + domain).collect(Collectors.toList());
     private static final List<String> LOCAL_NETWORKS = Arrays.asList("10.0.0.0/8", "172.16.0.0/12",
         "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10");
 

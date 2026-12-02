@@ -341,10 +341,19 @@ public final class SubscriptionAudit {
         var rules = defaults.withServiceRoute(RoutePolicy.Service.YANDEX, vpn).xrayRules();
         var imported = rules.getJSONObject(rules.length() - 2);
         var domains = imported.getJSONArray("domain").toList();
-        check(imported.getString("outboundTag").equals("direct") && domains.size() == 23
+        check(imported.getString("outboundTag").equals("direct")
             && domains.containsAll(List.of("domain:ru", "domain:su", "domain:xn--p1ai", "domain:yastatic.net",
-                "domain:wbstatic.net", "domain:ozonusercontent.com", "domain:rustore.team"))
-            && !domains.contains("domain:net"), "Use the compact upstream list without routing the entire .net zone");
+                "domain:wbstatic.net", "domain:ozon.com", "domain:rustore.tv", "domain:2gis.com"))
+            && !domains.contains("domain:net") && !domains.contains("domain:com")
+            && !domains.contains("domain:max.ru"), "Keep service routes compact and avoid overriding the entire .net or .com zone");
+        for (var service : RoutePolicy.Service.values()) {
+            for (String domain : service.domains) {
+                check(domains.stream().anyMatch(rule -> {
+                    String suffix = rule.toString().substring("domain:".length());
+                    return domain.equals(suffix) || domain.endsWith("." + suffix);
+                }), "Cover every service domain by default: " + domain);
+            }
+        }
         for (int i = 0; i < 7; i++) {
             check(rules.getJSONObject(i).getString("outboundTag").equals("vpn"),
                 "Explicit site rules are evaluated before the category");
