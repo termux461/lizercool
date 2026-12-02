@@ -36,5 +36,6 @@
     <string name="subscription_date_unknown">—</string>
     <string name="subscription_auto_refresh">Автообновление серверов</string>
     <string name="route_local_networks_hint">Частные и link-local адреса IPv4 и IPv6.</string>
+    <string name="route_russian_domains_hint">Доменные зоны России и ресурсы Яндекса из V2Fly.</string>
     <string name="update_progress_percent">%1$d%%</string>
 </resources>

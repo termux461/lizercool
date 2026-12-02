@@ -1557,8 +1557,12 @@ public final class MainActivity extends Activity {
             copy.setGravity(Gravity.CENTER_VERTICAL);
             copy.setMinimumHeight(dp(48));
             copy.addView(text(rule.display(), 16, ink, true));
-            if (rule.kind() != RoutePolicy.Kind.LAN) copy.addView(text(rule.kind().label, 12, muted, false));
-            else copy.addView(text("Частные и link-local адреса IPv4 и IPv6", 12, muted, false));
+            String hint = switch (rule.kind()) {
+                case LAN -> getString(R.string.route_local_networks_hint);
+                case RU_DOMAINS -> getString(R.string.route_russian_domains_hint);
+                default -> rule.kind().label;
+            };
+            copy.addView(text(hint, 12, muted, false));
             clickable(copy, () -> editRule(index));
             heading.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
             Switch enabled = toggle("Правило " + rule.display(), rule.enabled());
@@ -1673,15 +1677,16 @@ public final class MainActivity extends Activity {
         EditText value = dialogInput(context, "");
         value.setId(View.generateViewId());
         fieldName.setLabelFor(value.getId());
-        if (old != null && old.kind() != RoutePolicy.Kind.LAN) value.setText(old.display());
-        var lane = text("Частные и link-local адреса IPv4 и IPv6.", 14, muted, false);
+        if (old != null && old.kind().takesValue()) value.setText(old.display());
+        var ruleHint = text("", 14, muted, false);
         Runnable showInput = () -> {
             RoutePolicy.Kind kind = kinds[type.getSelectedItemPosition()];
-            fieldName.setVisibility(kind == RoutePolicy.Kind.LAN ? View.GONE : View.VISIBLE);
-            value.setVisibility(kind == RoutePolicy.Kind.LAN ? View.GONE : View.VISIBLE);
-            lane.setVisibility(kind == RoutePolicy.Kind.LAN ? View.VISIBLE : View.GONE);
-            lane.setText(R.string.route_local_networks_hint);
-            lane.setTextColor(muted);
+            fieldName.setVisibility(kind.takesValue() ? View.VISIBLE : View.GONE);
+            value.setVisibility(kind.takesValue() ? View.VISIBLE : View.GONE);
+            ruleHint.setVisibility(kind.takesValue() ? View.GONE : View.VISIBLE);
+            ruleHint.setText(kind == RoutePolicy.Kind.RU_DOMAINS
+                ? R.string.route_russian_domains_hint : R.string.route_local_networks_hint);
+            ruleHint.setTextColor(muted);
             value.setHint(kind.example);
             value.setError(null);
         };
@@ -1695,7 +1700,7 @@ public final class MainActivity extends Activity {
         add(inner, type, 2);
         add(inner, fieldName, 12);
         add(inner, value, 2);
-        add(inner, lane, 8);
+        add(inner, ruleHint, 8);
         add(inner, text("Направление трафика", 13, muted, true), 14);
         add(inner, action, 3);
         showInput.run();
@@ -1716,10 +1721,10 @@ public final class MainActivity extends Activity {
                 updateRule(position, rule);
                 dialog.dismiss();
             } catch (IllegalArgumentException failure) {
-                if (kind == RoutePolicy.Kind.LAN) {
-                    lane.setText(failure.getMessage());
-                    lane.announceForAccessibility(failure.getMessage());
-                    lane.setTextColor(danger);
+                if (!kind.takesValue()) {
+                    ruleHint.setText(failure.getMessage());
+                    ruleHint.announceForAccessibility(failure.getMessage());
+                    ruleHint.setTextColor(danger);
                 } else {
                     value.requestFocus();
                     value.setError(failure.getMessage());

@@ -26,10 +26,12 @@ final class RoutePolicy {
 
     enum Kind {
         DOMAIN("Домен", "example.org"), ZONE("Доменная зона", ".рф"),
-        IP("IP или подсеть", "192.0.2.10 или 2001:db8::/32"), LAN("Локальные сети", "");
+        IP("IP или подсеть", "192.0.2.10 или 2001:db8::/32"), LAN("Локальные сети", ""),
+        RU_DOMAINS("Российские домены", "");
         final String label;
         final String example;
         Kind(String label, String example) { this.label = label; this.example = example; }
+        boolean takesValue() { return !example.isEmpty(); }
     }
 
     enum Dns {
@@ -54,7 +56,15 @@ final class RoutePolicy {
         }
     }
 
-    private static final List<String> YANDEX_DOMAINS = List.of("yandex.ru", "ya.ru", "yandex.net", "yastatic.net", "dzen.ru");
+    private static final int FORMAT = 2;
+    private static final List<String> LEGACY_RU_ZONES = List.of("ru", "su", "xn--p1ai");
+    private static final List<String> YANDEX_DOMAINS = List.of("yandex.ru", "ya.ru", "yandex.net",
+        "yastatic.net", "yastat.net", "dzen.ru", "dzeninfra.ru");
+    // V2Fly domain-list-community, tld-ru and selected Yandex resource domains (see THIRD_PARTY.md).
+    private static final List<String> RU_DOMAINS = List.of("domain:moscow", "domain:ru", "domain:su", "domain:tatar",
+        "domain:xn--80adxhks", "domain:xn--80asehdb", "domain:xn--80aswg", "domain:xn--c1avg",
+        "domain:xn--d1acj3b", "domain:xn--p1acf", "domain:xn--p1ai",
+        "domain:yandex.net", "domain:yastatic.net", "domain:yastat.net");
     private static final List<String> LOCAL_NETWORKS = Arrays.asList("10.0.0.0/8", "172.16.0.0/12",
         "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10");
 
@@ -63,7 +73,7 @@ final class RoutePolicy {
             value = switch (kind) {
                 case DOMAIN, ZONE -> domain(kind, value);
                 case IP -> address(value);
-                case LAN -> "";
+                case LAN, RU_DOMAINS -> "";
             };
         }
         String display() {
@@ -71,7 +81,7 @@ final class RoutePolicy {
                 case DOMAIN -> IDN.toUnicode(value);
                 case ZONE -> "." + IDN.toUnicode(value);
                 case IP -> value;
-                case LAN -> kind.label;
+                case LAN, RU_DOMAINS -> kind.label;
             };
         }
         private int specificity() {
@@ -98,8 +108,7 @@ final class RoutePolicy {
     }
 
     static RoutePolicy defaults() {
-        return new RoutePolicy(Arrays.asList(new Rule(Kind.ZONE, ".ru", Action.DIRECT, true),
-            new Rule(Kind.ZONE, ".su", Action.DIRECT, true), new Rule(Kind.ZONE, ".рф", Action.DIRECT, true),
+        return new RoutePolicy(List.of(new Rule(Kind.RU_DOMAINS, "", Action.DIRECT, true),
             new Rule(Kind.LAN, "", Action.DIRECT, true)), Action.VPN, true, Dns.CLOUDFLARE);
     }
 
@@ -170,6 +179,7 @@ final class RoutePolicy {
                 case ZONE -> row.put("domain", new JSONArray().put("domain:" + rule.value));
                 case IP -> row.put("ip", new JSONArray().put(rule.value));
                 case LAN -> row.put("ip", new JSONArray(LOCAL_NETWORKS));
+                case RU_DOMAINS -> row.put("domain", new JSONArray(RU_DOMAINS));
             }
             rows.put(row);
         }
@@ -180,7 +190,7 @@ final class RoutePolicy {
         JSONArray data = new JSONArray();
         for (Rule rule : rules) data.put(new JSONObject().put("kind", rule.kind.name()).put("value", rule.value)
             .put("action", rule.action.name()).put("enabled", rule.enabled));
-        return new JSONObject().put("rules", data).put("fallback", fallback.name())
+        return new JSONObject().put("format", FORMAT).put("rules", data).put("fallback", fallback.name())
             .put("killSwitch", killSwitch).put("dns", dns.name());
     }
 
@@ -196,6 +206,12 @@ final class RoutePolicy {
         }
         if (json.optBoolean("lanDirect", false) && rules.stream().noneMatch(rule -> rule.kind == Kind.LAN)) {
             rules.add(new Rule(Kind.LAN, "", Action.DIRECT, true));
+        }
+        if (json.optInt("format", 1) < FORMAT
+                && rules.stream().noneMatch(rule -> rule.kind == Kind.RU_DOMAINS)
+                && LEGACY_RU_ZONES.stream().allMatch(zone ->
+                    rules.contains(new Rule(Kind.ZONE, zone, Action.DIRECT, true)))) {
+            rules.add(new Rule(Kind.RU_DOMAINS, "", Action.DIRECT, true));
         }
         return new RoutePolicy(rules, Action.valueOf(json.getString("fallback")),
             json.optBoolean("killSwitch", true), Dns.fromId(json.optString("dns")));
