@@ -118,15 +118,18 @@ public final class NetworkHandoffAudit {
         handoff.failed(WIFI, 10);
         expect(handoff.decide(both, 10), START, CELL, 0);
         handoff.connected(CELL);
-        expect(handoff.decide(both, 20), DEFER, WIFI, 990);
-        expect(handoff.decide(both, 1010), DEFER, WIFI, 2000);
-        expect(handoff.decide(both, 3010), START, WIFI, 0);
-        long delay = handoff.failed(WIFI, 3100);
+        expect(handoff.decide(both, 20), DEFER, WIFI, 29_990);
+        expect(handoff.decide(both, 30_010), DEFER, WIFI, 2_000);
+        expect(handoff.decide(both, 32_010), START, WIFI, 0);
+        long delay = handoff.failed(WIFI, 32_100);
         if (delay != 2000) throw new AssertionError("Mobile success must preserve Wi-Fi backoff");
-        expect(handoff.decide(both, 3100), START, CELL, 0);
-        handoff.failed(CELL, 3150);
-        expect(handoff.decide(both, 3150), DEFER, WIFI, 1000);
-        expect(handoff.decide(both, 4150), START, CELL, 0);
+        expect(handoff.decide(both, 32_100), START, CELL, 0);
+        handoff.connected(CELL);
+        expect(handoff.decide(both, 32_150), DEFER, WIFI, 59_950);
+        var wifiOnly = List.of(link(WIFI, true));
+        expect(handoff.decide(wifiOnly, 32_150), DEFER, WIFI, 1_950);
+        if (handoff.running() != null) throw new AssertionError("Stop using the lost mobile path");
+        expect(handoff.decide(wifiOnly, 34_100), START, WIFI, 0);
     }
 
     private static NetworkHandoff.Path<String> path(String network, String dns) {
