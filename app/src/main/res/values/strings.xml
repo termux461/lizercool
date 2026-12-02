@@ -1,4 +1,26 @@
 <resources>
     <string name="server_selected_status">Выбран · %1$s</string>
     <string name="server_latency">Доступен · %1$d мс</string>
+    <string name="server_favorites_only">Только избранные</string>
+    <string name="server_favorite_add">В избранное · %1$s</string>
+    <string name="server_favorite_remove">Убрать из избранного · %1$s</string>
+    <string name="vpn_tile_label">Lizercool VPN</string>
+    <string name="vpn_tile_accessibility">%1$s · %2$s</string>
+    <string name="vpn_tile_off">Отключён</string>
+    <string name="vpn_tile_starting">Подключение</string>
+    <string name="vpn_tile_connected">Подключён</string>
+    <string name="vpn_tile_waiting">Переподключение</string>
+    <string name="vpn_tile_protecting">Включаем защиту</string>
+    <string name="vpn_tile_blocked">Трафик заблокирован</string>
+    <string name="vpn_tile_stopping">Отключение</string>
+    <string name="vpn_tile_unconfirmed">Защита не подтверждена</string>
+    <string name="vpn_tile_open_app">Откройте Lizercool на главном экране</string>
+    <string name="vpn_tile_failed">Ошибка подключения</string>
+    <string name="ping_endpoint_option">%1$s\n%2$s</string>
+    <string name="subscription_refresh_servers">Обновить серверы</string>
+    <string name="subscription_refreshing">Обновляем…</string>
+    <string name="subscription_date_unknown">—</string>
+    <string name="subscription_auto_refresh">Автообновление серверов</string>
+    <string name="route_local_networks_hint">Частные и link-local адреса IPv4 и IPv6.</string>
+    <string name="update_progress_percent">%1$d%%</string>
 </resources>

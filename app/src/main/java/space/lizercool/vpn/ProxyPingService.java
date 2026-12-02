@@ -42,6 +42,7 @@ public final class ProxyPingService extends VpnService {
     static final int TIMEOUT = -2;
     static final int NO_NETWORK = -3;
     static final String OUTBOUNDS = "outbounds";
+    static final String ENDPOINT = "endpoint";
     static final String DELAYS = "delays";
     static final String NETWORK = "network";
     static final String PROTECT = "protect";
@@ -85,12 +86,13 @@ public final class ProxyPingService extends VpnService {
         if (message.what != PROBE || pending.containsKey(token)) return true;
         var request = message.getData();
         var outbounds = request.getStringArrayList(OUTBOUNDS);
+        var endpoint = PingEndpoint.fromId(request.getString(ENDPOINT));
         Network network = request.getParcelable(NETWORK);
         boolean protect = request.getBoolean(PROTECT);
         long deadline = request.getLong(DEADLINE);
-        var cancellation = new ProxyGet.Cancellation(() -> SystemClock.elapsedRealtime() < deadline);
+        var cancellation = new ProxyGet.Cancellation(() -> deadline - SystemClock.elapsedRealtime());
         Future<?> work = worker.submit(() -> {
-            int[] delays = measure(outbounds, network, protect, cancellation);
+            int[] delays = measure(outbounds, endpoint, network, protect, cancellation);
             main.post(() -> {
                 Job job = pending.get(token);
                 if (job == null || job.cancellation != cancellation) return;
@@ -115,11 +117,13 @@ public final class ProxyPingService extends VpnService {
         super.onDestroy();
     }
 
-    private int[] measure(ArrayList<String> input, Network network, boolean protect, ProxyGet.Cancellation cancellation) {
+    private int[] measure(ArrayList<String> input, PingEndpoint endpoint, Network network, boolean protect,
+                          ProxyGet.Cancellation cancellation) {
         if (input == null || input.size() > MAX_GROUP_SIZE) return new int[0];
         var delays = new int[input.size()];
         Arrays.fill(delays, ERROR);
-        if (cancellation.cancelled() || input.isEmpty() || input.stream().mapToLong(String::length).sum() > MAX_GROUP_CHARS) return delays;
+        if (endpoint == null || cancellation.cancelled() || input.isEmpty()
+                || input.stream().mapToLong(String::length).sum() > MAX_GROUP_CHARS) return delays;
         var link = network == null ? null : getSystemService(ConnectivityManager.class).getLinkProperties(network);
         if (link == null) {
             Arrays.fill(delays, NO_NETWORK);
@@ -132,13 +136,12 @@ public final class ProxyPingService extends VpnService {
                 protectorRegistered = true;
             }
             TunnelService.installBootstrapDns(PROTECTOR, TunnelService.bootstrapDns(link), 0);
-            var target = new URL(Xray.PROBE_URL);
-            int[] group = measureGroup(input, target, network, cancellation);
+            int[] group = measureGroup(input, endpoint, network, cancellation);
             if (group != null) return group;
             // A broken outbound must not invalidate the other servers before any GET has run.
             if (input.size() > 1) {
                 for (int i = 0; i < input.size() && !cancellation.cancelled(); i++) {
-                    int[] one = measureGroup(Collections.singletonList(input.get(i)), target, network, cancellation);
+                    int[] one = measureGroup(Collections.singletonList(input.get(i)), endpoint, network, cancellation);
                     if (one != null) delays[i] = one[0];
                 }
             }
@@ -151,14 +154,15 @@ public final class ProxyPingService extends VpnService {
         return delays;
     }
 
-    private static int[] measureGroup(List<String> input, URL target, Network network, ProxyGet.Cancellation cancellation) throws Exception {
+    private static int[] measureGroup(List<String> input, PingEndpoint endpoint, Network network,
+                                      ProxyGet.Cancellation cancellation) throws Exception {
+        URL target = new URL(endpoint.url());
         String password = UUID.randomUUID().toString();
         int port = ProxyGet.loopbackPort();
         try {
             var outbounds = new ArrayList<JSONObject>(input.size());
             for (String source : input) outbounds.add(new JSONObject(source));
-            var configuration = Xray.proxyProbeConfig(outbounds, port, password, target.getHost(), target.getDefaultPort(),
-                network::getAllByName);
+            var configuration = Xray.proxyProbeConfig(outbounds, port, password, endpoint, network::getAllByName);
             if (cancellation.cancelled()) return null;
             Xray.start(configuration);
         } catch (Exception invalid) {

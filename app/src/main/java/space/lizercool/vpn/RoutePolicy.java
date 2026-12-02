@@ -82,7 +82,7 @@ final class RoutePolicy {
         String value = input.trim().replace('。', '.').replace('．', '.').replace('｡', '.');
         if (kind == Kind.ZONE && value.startsWith(".")) value = value.substring(1);
         if (value.endsWith(".")) value = value.substring(0, value.length() - 1);
-        if (!value.isEmpty() && !value.startsWith(".") && !value.matches("[0-9.]+")) {
+        if (!value.isEmpty() && !value.startsWith(".") && !value.endsWith(".") && !value.matches("[0-9.]+")) {
             try {
                 value = IDN.toASCII(value, IDN.USE_STD3_ASCII_RULES).toLowerCase(Locale.ROOT);
                 if (value.length() <= 253 && !value.matches("[0-9.]+") && (kind == Kind.ZONE || value.contains("."))) return value;

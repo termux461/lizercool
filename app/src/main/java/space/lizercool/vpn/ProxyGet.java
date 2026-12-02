@@ -16,6 +16,7 @@ import java.util.Set;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
@@ -42,21 +43,29 @@ final class ProxyGet {
 
     static final class Cancellation {
         private final Set<Socket> sockets = new HashSet<>();
-        private final java.util.function.BooleanSupplier permitted;
+        private final LongSupplier remaining;
         private boolean cancelled;
 
-        Cancellation() { this(() -> true); }
+        Cancellation() { this(() -> Long.MAX_VALUE); }
 
-        Cancellation(java.util.function.BooleanSupplier permitted) { this.permitted = permitted; }
+        Cancellation(LongSupplier remaining) { this.remaining = remaining; }
 
-        synchronized void add(Socket socket) throws IOException {
-            if (cancelled()) throw new IOException("Proxy GET cancelled");
+        synchronized int add(Socket socket) throws IOException {
+            if (cancelled) throw new IOException("Proxy GET cancelled");
+            long budget = remaining.getAsLong();
+            if (budget <= 0) throw new SocketTimeoutException("Proxy GET lease expired");
             sockets.add(socket);
+            return (int) Math.min(TIMEOUT_MS, budget);
         }
 
         synchronized void remove(Socket socket) { sockets.remove(socket); }
 
-        synchronized boolean cancelled() { return cancelled || !permitted.getAsBoolean(); }
+        synchronized boolean cancelled() { return cancelled || remaining.getAsLong() <= 0; }
+
+        synchronized void check() throws IOException {
+            if (cancelled) throw new IOException("Proxy GET cancelled");
+            if (remaining.getAsLong() <= 0) throw new SocketTimeoutException("Proxy GET lease expired");
+        }
 
         synchronized void cancel() {
             cancelled = true;
@@ -78,18 +87,19 @@ final class ProxyGet {
         SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
         long started = System.nanoTime();
         try (Socket socket = new Socket()) {
-            cancellation.add(socket);
+            int readBudget = cancellation.add(socket);
             var timedOut = new AtomicBoolean();
             var timeout = deadline.schedule(() -> {
                 timedOut.set(true);
                 try { socket.close(); } catch (IOException ignored) { }
-            }, TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            }, readBudget, TimeUnit.MILLISECONDS);
             try {
-                socket.connect(new InetSocketAddress("127.0.0.1", proxyPort), TIMEOUT_MS);
+                socket.connect(new InetSocketAddress("127.0.0.1", proxyPort), readBudget);
                 send(socket, "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority
                     + "\r\nProxy-Authorization: Basic " + credentials + "\r\n\r\n");
                 if (readResponse(socket) != 200) throw new IOException("Proxy CONNECT failed");
-                requestGet(socket, factory, target, port, host);
+                requestGet(socket, factory, target, port, host, cancellation);
+                cancellation.check();
                 return (int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
             } catch (IOException failure) {
                 if (timedOut.get()) throw new SocketTimeoutException("Proxy GET timed out");
@@ -101,13 +111,16 @@ final class ProxyGet {
         }
     }
 
-    private static void requestGet(Socket socket, SSLSocketFactory factory, URL target, int port, String host)
+    private static void requestGet(Socket socket, SSLSocketFactory factory, URL target, int port, String host,
+                                   Cancellation cancellation)
             throws IOException {
+        cancellation.check();
         try (SSLSocket tls = (SSLSocket) factory.createSocket(socket, target.getHost(), port, true)) {
             var parameters = tls.getSSLParameters();
             parameters.setEndpointIdentificationAlgorithm("HTTPS");
             tls.setSSLParameters(parameters);
             tls.startHandshake();
+            cancellation.check();
             String path = target.getFile().isEmpty() ? "/" : target.getFile();
             send(tls, "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n");
             int code = readResponse(tls);

@@ -10,6 +10,9 @@ import android.util.Base64;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
+import java.util.Collections;
 import java.util.UUID;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -31,8 +34,11 @@ final class SessionStore {
     private static boolean protectionWriteFailed;
     private static boolean previousProtection;
     private static boolean deviceWriteFailed;
+    private record SessionCatalog(String session, SubscriptionCheck.Catalog catalog) {}
+    private static volatile SessionCatalog latest;
     private final SharedPreferences prefs;
     record Session(String cookie, boolean unavailable) {}
+    record SubscriptionDates(Instant expiresAt, long refreshedAt) {}
     private static final class MissingSessionKey extends GeneralSecurityException {}
 
     SessionStore(Context context) {
@@ -56,7 +62,7 @@ final class SessionStore {
     void replaceSession(String expected, String cookie) throws Exception {
         synchronized (SESSION_LOCK) {
             Session current = readSession();
-            if (current.unavailable || !current.cookie.equals(expected)) {
+            if (current.unavailable || !current.cookie.equals(expected) || revokedSessions.contains(cookie)) {
                 throw new GeneralSecurityException("Account session unavailable or changed");
             }
             saveSession(cookie);
@@ -70,10 +76,14 @@ final class SessionStore {
         String sealed = Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP) + ":" + Base64.encodeToString(data, Base64.NO_WRAP);
         String previous = prefs.getString("session", null);
         String selected = prefs.getString("selectedServer", null);
-        if (!prefs.edit().putString("session", sealed).remove("selectedServer").commit()) {
-            prefs.edit().putString("session", previous).putString("selectedServer", selected).apply();
+        String expiry = prefs.getString("subscriptionExpiresAt", null);
+        long refreshedAt = prefs.getLong("subscriptionRefreshedAt", 0);
+        if (!withoutSubscriptionDates(prefs.edit().putString("session", sealed).remove("selectedServer")).commit()) {
+            prefs.edit().putString("session", previous).putString("selectedServer", selected)
+                .putString("subscriptionExpiresAt", expiry).putLong("subscriptionRefreshedAt", refreshedAt).apply();
             throw new GeneralSecurityException("Unable to persist session");
         }
+        latest = new SessionCatalog(cookie, SubscriptionCheck.Catalog.EMPTY);
     }
 
     Session session() {
@@ -82,7 +92,7 @@ final class SessionStore {
 
     private Session readSession() {
         String saved = prefs.getString("session", "");
-        if (saved.isEmpty()) return new Session("", false);
+        if (saved.isEmpty()) { latest = null; return new Session("", false); }
         try {
             String[] parts = saved.split(":", 2);
             if (parts.length != 2) throw new IllegalArgumentException("Invalid session ciphertext");
@@ -91,23 +101,87 @@ final class SessionStore {
             String cookie = new String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), StandardCharsets.UTF_8);
             if (!LizercoolApi.validSessionCookie(cookie)) throw new IllegalArgumentException("Invalid stored session");
             if (revokedSessions.contains(cookie)) return new Session("", false);
+            if (latest == null || !latest.session.equals(cookie)) latest = new SessionCatalog(cookie, SubscriptionCheck.Catalog.EMPTY);
             return new Session(cookie, false);
         } catch (MissingSessionKey | KeyPermanentlyInvalidatedException | AEADBadTagException | IllegalArgumentException damaged) {
-            prefs.edit().remove("session").remove("selectedServer").commit();
+            latest = null;
+            withoutSubscriptionDates(prefs.edit().remove("session").remove("selectedServer")).commit();
             return new Session("", false);
         } catch (Exception unavailable) {
             return new Session("", true);
         }
     }
 
-    void recognizeRevokedSession(String cookie) { revokedSessions.add(cookie); }
+    void recognizeRevokedSession(String cookie) {
+        synchronized (SESSION_LOCK) {
+            revokedSessions.add(cookie);
+            if (latest != null && latest.session.equals(cookie)) latest = null;
+        }
+    }
+
+    boolean currentCatalogSession(String cookie) {
+        var snapshot = latest;
+        return snapshot != null && snapshot.session.equals(cookie);
+    }
+
+    SubscriptionCheck.Catalog catalog(String session) {
+        var snapshot = latest;
+        return snapshot != null && snapshot.session.equals(session) ? snapshot.catalog : SubscriptionCheck.Catalog.EMPTY;
+    }
 
     boolean clearSession(String expected) {
         synchronized (SESSION_LOCK) {
             Session current = readSession();
             if (current.unavailable || (!current.cookie.isEmpty() && !current.cookie.equals(expected))) return false;
-            return prefs.edit().remove("session").remove("selectedServer").commit();
+            latest = null;
+            return withoutSubscriptionDates(prefs.edit().remove("session").remove("selectedServer")).commit();
         }
+    }
+
+    private static SharedPreferences.Editor withoutSubscriptionDates(SharedPreferences.Editor changes) {
+        return changes.remove("subscriptionExpiresAt").remove("subscriptionRefreshedAt");
+    }
+
+    SubscriptionDates subscriptionDates() {
+        Instant expiresAt;
+        try { expiresAt = Instant.parse(prefs.getString("subscriptionExpiresAt", "")); }
+        catch (DateTimeParseException invalid) { expiresAt = null; }
+        return new SubscriptionDates(expiresAt, prefs.getLong("subscriptionRefreshedAt", 0));
+    }
+
+    void recordSubscription(String session, SubscriptionCheck.Result result, String retained, boolean force, long elapsed) {
+        synchronized (SESSION_LOCK) {
+            if (latest == null || !latest.session.equals(session)) return;
+            var previous = latest.catalog;
+            boolean refresh = previous.shouldRefresh(force, autoRefreshSubscription(), elapsed);
+            latest = new SessionCatalog(session, previous.after(result, retained, refresh, elapsed));
+            var account = result.account();
+            if (account == null || (!account.revoked() && !account.activeAt(elapsed))) return;
+            Instant expiry = account.expiresAt();
+            var dates = subscriptionDates();
+            boolean newExpiry = expiry != null && !expiry.equals(dates.expiresAt);
+            boolean newList = refresh && result.refreshedServers();
+            if (!newExpiry && !newList) return;
+            var changes = prefs.edit();
+            if (newExpiry) changes.putString("subscriptionExpiresAt", expiry.toString());
+            if (newList) changes.putLong("subscriptionRefreshedAt", System.currentTimeMillis());
+            changes.apply();
+        }
+    }
+
+    boolean autoRefreshSubscription() { return prefs.getBoolean("autoRefreshSubscription", true); }
+    void autoRefreshSubscription(boolean enabled) { prefs.edit().putBoolean("autoRefreshSubscription", enabled).apply(); }
+
+    boolean hasSavedSession() { return prefs.contains("session"); }
+
+    ServerFavorites favorites() {
+        return new ServerFavorites(prefs.getStringSet("favoriteServers", Collections.emptySet()),
+            prefs.getBoolean("autoFavoritesOnly", false));
+    }
+
+    void favorites(ServerFavorites value) {
+        prefs.edit().putStringSet("favoriteServers", value.fingerprints())
+            .putBoolean("autoFavoritesOnly", value.autoOnly()).apply();
     }
 
     String selectedServer() { return prefs.getString("selectedServer", ""); }
@@ -118,6 +192,15 @@ final class SessionStore {
             if (!current.unavailable && current.cookie.equals(session)) prefs.edit().putString("selectedServer", fingerprint).apply();
         }
     }
+    PingEndpoint pingEndpoint() {
+        PingEndpoint endpoint = PingEndpoint.fromId(prefs.getString("pingEndpoint", ""));
+        return endpoint == null ? PingEndpoint.CLOUDFLARE : endpoint;
+    }
+
+    void pingEndpoint(PingEndpoint endpoint) {
+        prefs.edit().putString("pingEndpoint", endpoint.name()).apply();
+    }
+
     boolean dark() { return prefs.getBoolean("dark", true); }
     void dark(boolean enabled) { prefs.edit().putBoolean("dark", enabled).apply(); }
     boolean notificationPrompted() { return prefs.getBoolean("notificationsPrompted", false); }

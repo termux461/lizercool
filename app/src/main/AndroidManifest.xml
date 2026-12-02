@@ -14,6 +14,7 @@
     </queries>
     <application
         android:allowBackup="false"
+        android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:usesCleartextTraffic="false"
         android:icon="@drawable/ic_vpn"
@@ -32,6 +33,14 @@
             </intent-filter>
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-controlled VPN data tunnel" />
+        </service>
+        <service android:name=".VpnTileService" android:exported="true"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:label="@string/vpn_tile_label" android:icon="@drawable/ic_vpn_tile">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="true" />
         </service>
         <service android:name=".ProxyPingService" android:exported="false" android:process=":ping" />
         <provider android:name=".UpdateApk" android:authorities="space.lizercool.vpn.update"

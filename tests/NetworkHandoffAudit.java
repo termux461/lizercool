@@ -13,6 +13,7 @@ public final class NetworkHandoffAudit {
         waitAndRecover();
         backoffAndCancel();
         fallbackAndRetryPrimary();
+        lostPathWhileAlternateCoolsDown();
         bootstrapResolverFallback();
         System.out.println("Network handoff audit passed for Wi-Fi, cellular, outages, retries and cancellation.");
     }
@@ -99,6 +100,18 @@ public final class NetworkHandoffAudit {
 
     private static NetworkHandoff.Path<String> path(String network, String dns) {
         return new NetworkHandoff.Path<>(network, List.of(dns), network + "0");
+    }
+
+    private static void lostPathWhileAlternateCoolsDown() {
+        var handoff = new NetworkHandoff<String>();
+        var cell = link(CELL, true);
+        handoff.begin();
+        handoff.failed(CELL, 0);
+        expect(handoff.decide(List.of(link(WIFI, true), cell), 100), START, WIFI, 0);
+        handoff.connected(WIFI);
+        expect(handoff.decide(List.of(cell), 200), DEFER, CELL, 800);
+        if (handoff.running() != null) throw new AssertionError("Stop using the disappeared network while waiting");
+        expect(handoff.decide(List.of(cell), 1_000), START, CELL, 0);
     }
 
     private static void bootstrapResolverFallback() {

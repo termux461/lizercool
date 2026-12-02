@@ -25,7 +25,11 @@ final class GitHubUpdates {
     private static final int MAX_METADATA_BYTES = 1024 * 1024;
     private static final long MAX_APK_BYTES = 256L * 1024 * 1024;
 
-    record Release(String version, String url, String digest, long size) {}
+    record Release(String version, String url, String digest, long size) {
+        JSONObject metadata() throws JSONException {
+            return new JSONObject().put("version", version).put("url", url).put("digest", digest).put("size", size);
+        }
+    }
 
     private GitHubUpdates() {}
 
@@ -59,6 +63,18 @@ final class GitHubUpdates {
         return asset(assets, tag, version, "universal");
     }
 
+    static Release fromCache(JSONObject data, String installed, boolean preferArm64) throws JSONException {
+        String version = data.getString("version");
+        String url = data.getString("url");
+        String digest = data.getString("digest");
+        long size = data.getLong("size");
+        if (!newer(version, installed) || !validAsset("sha256:" + digest, size)) return null;
+        String tag = "v" + version;
+        if (!url.equals(assetUrl(tag, version, "universal"))
+                && !(preferArm64 && url.equals(assetUrl(tag, version, "arm64-v8a")))) return null;
+        return new Release(version, url, digest, size);
+    }
+
     private static boolean newer(String version, String installed) {
         if (!VERSION.matcher(version).matches() || !VERSION.matcher(installed).matches()) return false;
         String[] next = version.split("[.]");
@@ -72,18 +88,26 @@ final class GitHubUpdates {
 
     private static Release asset(JSONArray assets, String tag, String version, String abi) {
         String name = "lizercool-" + version + "-" + abi + ".apk";
-        String url = "https://github.com/" + REPO + "/releases/download/" + tag + "/" + name;
+        String url = assetUrl(tag, version, abi);
         for (int i = 0; i < assets.length(); i++) {
             JSONObject asset = assets.optJSONObject(i);
             if (asset == null || !name.equals(asset.optString("name"))) continue;
             String digest = asset.optString("digest");
             long size = asset.optLong("size");
             if ("uploaded".equals(asset.optString("state")) && url.equals(asset.optString("browser_download_url"))
-                    && SHA256.matcher(digest).matches() && size > 0 && size <= MAX_APK_BYTES) {
+                    && validAsset(digest, size)) {
                 return new Release(version, url, digest.substring(7), size);
             }
         }
         return null;
+    }
+
+    private static boolean validAsset(String digest, long size) {
+        return SHA256.matcher(digest).matches() && size > 0 && size <= MAX_APK_BYTES;
+    }
+
+    private static String assetUrl(String tag, String version, String abi) {
+        return "https://github.com/" + REPO + "/releases/download/" + tag + "/lizercool-" + version + "-" + abi + ".apk";
     }
 
     static void download(Release release, OutputStream output, LongConsumer progress) throws IOException {
@@ -121,6 +145,10 @@ final class GitHubUpdates {
         }
     }
 
+    static void verifyCached(InputStream input, Release release) throws IOException {
+        verifyDownload(input, null, release, null);
+    }
+
     static boolean trustedAssetRedirect(URL url) {
         return "https".equals(url.getProtocol()) && url.getUserInfo() == null
             && (url.getPort() == -1 || url.getPort() == 443)
@@ -149,7 +177,7 @@ final class GitHubUpdates {
             if (size > limit || System.nanoTime() - start > 180_000_000_000L) {
                 throw new IOException("Response exceeded size or time limit");
             }
-            output.write(buffer, 0, count);
+            if (output != null) output.write(buffer, 0, count);
             if (progress != null) progress.accept(size);
         }
         return size;

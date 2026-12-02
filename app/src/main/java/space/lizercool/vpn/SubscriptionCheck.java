@@ -1,10 +1,13 @@
 package space.lizercool.vpn;
 
+import android.os.SystemClock;
+
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
@@ -17,6 +20,10 @@ final class SubscriptionCheck {
     enum SignInStage { LOGIN, ACCOUNT, SERVERS, SAVE_SESSION }
 
     record Result(LizercoolApi.Account account, List<Xray.Server> servers, boolean sessionExpired, String notice) {
+        boolean refreshedServers() {
+            return !sessionExpired && account != null && !account.revoked() && servers != null && !servers.isEmpty() && notice.isEmpty();
+        }
+
         String revokedReason(String fingerprint) {
             if (sessionExpired) return "Сессия истекла";
             if (account == null) return "";
@@ -25,6 +32,20 @@ final class SubscriptionCheck {
                 return notice.isEmpty() ? "Активный сервер больше недоступен в подписке" : notice;
             }
             return "";
+        }
+
+        Xray.Server serverForStartup(String preferred, long now) {
+            if (sessionExpired || account == null || !account.activeAt(now) || servers == null || servers.isEmpty()) return null;
+            if (preferred.isEmpty()) return servers.get(0);
+            for (var server : servers) if (server.fingerprint().equals(preferred)) return server;
+            return null;
+        }
+
+        boolean authorizesProbes(List<Xray.Server> targets, long now) {
+            if (targets.isEmpty() || !refreshedServers() || !account.activeAt(now)) return false;
+            var allowed = new HashSet<String>();
+            for (var server : servers) allowed.add(server.fingerprint());
+            return targets.stream().allMatch(server -> allowed.contains(server.fingerprint()));
         }
 
         AccessLease confirmedLease(String fingerprint, long now) {
@@ -38,33 +59,81 @@ final class SubscriptionCheck {
         }
     }
 
+    // Process-local: neither server configurations nor lease clocks survive process death.
+    record Catalog(LizercoolApi.Account account, List<Xray.Server> servers, long nextCheck, long retryDelay) {
+        static final long INTERVAL = 6 * 60 * 60_000L;
+        static final Catalog EMPTY = new Catalog(null, Collections.emptyList(), 0, 0);
+
+        boolean due(long now) { return now >= nextCheck; }
+
+        boolean shouldRefresh(boolean force, boolean automatic, long now) {
+            return force || (automatic && due(now));
+        }
+
+        Catalog after(Result result, String retained, boolean refresh, long now) {
+            boolean confirmed = result.hasConfirmedAccount(now);
+            var nextAccount = confirmed ? result.account : account;
+            var nextServers = servers;
+            long next = nextCheck;
+            long retry = retryDelay;
+            if (confirmed) {
+                if (result.account.revoked()) nextServers = Collections.emptyList();
+                else if (refresh || result.servers.isEmpty()) nextServers = result.servers;
+                else nextServers = stillAvailable(result.servers, retained);
+            }
+            if (refresh) {
+                if (confirmed) {
+                    next = now + INTERVAL;
+                    retry = 0;
+                } else if (due(now)) {
+                    retry = retry == 0 ? 60_000 : Math.min(retry * 2, 15 * 60_000);
+                    next = now + retry;
+                }
+            }
+            return new Catalog(nextAccount, nextServers, next, retry);
+        }
+
+        private List<Xray.Server> stillAvailable(List<Xray.Server> verified, String retained) {
+            if (servers.isEmpty()) return servers;
+            // A capped list proves removal only for the specifically requested fingerprint.
+            var available = new HashSet<String>();
+            for (var server : verified) available.add(server.fingerprint());
+            var remaining = new ArrayList<>(servers);
+            boolean removed = remaining.removeIf(server -> !available.contains(server.fingerprint())
+                && (verified.size() < Xray.MAX_SERVERS || retained.equals(server.fingerprint())));
+            return removed ? Collections.unmodifiableList(remaining) : servers;
+        }
+    }
+
+    private record Observer(boolean forceCatalog, Consumer<Result> callback) {}
     private record Lookup(String session, String retainFingerprint) {}
-    private static final Map<Lookup, List<Consumer<Result>>> pending = new HashMap<>();
+    private static final Map<Lookup, List<Observer>> pending = new HashMap<>();
     private static final ExecutorService io = Executors.newSingleThreadExecutor();
 
     static synchronized void request(LizercoolApi api, SessionStore store, String session, String retainFingerprint,
-                                     Consumer<Result> completed) {
+                                     boolean forceCatalog, Consumer<Result> completed) {
         var lookup = new Lookup(session, retainFingerprint);
-        List<Consumer<Result>> observers = pending.get(lookup);
+        List<Observer> observers = pending.get(lookup);
         if (observers != null) {
-            observers.add(completed);
+            observers.add(new Observer(forceCatalog, completed));
             return;
         }
-        var callbacks = new ArrayList<Consumer<Result>>();
-        callbacks.add(completed);
+        var callbacks = new ArrayList<Observer>();
+        callbacks.add(new Observer(forceCatalog, completed));
         pending.put(lookup, callbacks);
         io.execute(() -> {
             Result result = fetch(api, session, retainFingerprint);
+            List<Observer> listeners;
+            synchronized (SubscriptionCheck.class) { listeners = pending.remove(lookup); }
             if (result.sessionExpired) store.recognizeRevokedSession(session);
-            try { complete(lookup, result); }
-            finally { if (result.sessionExpired) store.clearSession(session); }
+            else store.recordSubscription(session, result, retainFingerprint, listeners.stream().anyMatch(Observer::forceCatalog),
+                SystemClock.elapsedRealtime());
+            try {
+                for (var observer : listeners) observer.callback.accept(result);
+            } finally {
+                if (result.sessionExpired) store.clearSession(session);
+            }
         });
-    }
-
-    private static void complete(Lookup lookup, Result result) {
-        List<Consumer<Result>> callbacks;
-        synchronized (SubscriptionCheck.class) { callbacks = pending.remove(lookup); }
-        for (Consumer<Result> callback : callbacks) callback.accept(result);
     }
 
     private static Result fetch(LizercoolApi api, String session, String retainFingerprint) {

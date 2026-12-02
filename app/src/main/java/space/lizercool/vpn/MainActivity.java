@@ -4,8 +4,10 @@ import android.Manifest;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.StatusBarManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
@@ -16,6 +18,7 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.Icon;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.net.ConnectivityManager;
@@ -27,8 +30,10 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -51,6 +56,10 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.lang.ref.WeakReference;
+import java.time.DateTimeException;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -79,8 +88,9 @@ public final class MainActivity extends Activity {
         if (activity != null && activity.updatesEnabled()) activity.checkForUpdate(false);
     };
     private static boolean updateBusy;
+    private static boolean updateCacheChecked;
     private static GitHubUpdates.Release updateOffer;
-    private enum UpdatePhase { IDLE, AVAILABLE, DOWNLOADING, READY, INSTALLING, INSTALLED, DOWNLOAD_ERROR, INSTALL_ERROR }
+    private enum UpdatePhase { IDLE, AVAILABLE, DOWNLOADING, VERIFYING, READY, INSTALLING, INSTALLED, DOWNLOAD_ERROR, INSTALL_ERROR }
     private static UpdatePhase updatePhase = UpdatePhase.IDLE;
     private static int updatePercent;
     private static String updateStatus = "";
@@ -89,27 +99,38 @@ public final class MainActivity extends Activity {
     private static final int PRIMARY = 0xff5738d2;
     private int ink, muted, surface, card, border, accent, pale, primary, success, danger, liveSurface;
     private boolean awaitingVpnPermission;
+    private boolean connectAfterPermission;
+    private boolean resumed;
     private String renderedPage = "";
+    private String renderedWarning = "";
     private LinearLayout updateBanner;
+    private record UpdateBannerState(UpdatePhase phase, GitHubUpdates.Release release, String status,
+                                     boolean busy, boolean dismissed, boolean dark) {}
+    private UpdateBannerState renderedUpdateBanner;
     private TextView updateProgressLabel;
     private ProgressBar updateProgress;
     private SessionStore store;
     private LizercoolApi api;
     private ProxyPingClient ping;
-    private record PingRun(String session, List<Xray.Server> targets, boolean all, boolean automatic) {}
+    private record PingRun(String session, List<Xray.Server> targets, boolean all, boolean automatic, PingEndpoint endpoint) {}
     private final Map<String, Integer> pingResults = new HashMap<>();
     private PingRun pingRun;
+    private AccessLease pingLease;
     private final Runnable pingDeadline = this::expirePing;
     private int pingCompleted;
     private String cookie = "";
     private boolean storageUnavailable;
     private String keyDraft = "";
     private LizercoolApi.Account account;
-    private record SubscriptionSnapshot(String session, LizercoolApi.Account account, List<Xray.Server> servers) {}
-    private static volatile SubscriptionSnapshot loadedSubscription;
+    private static final DateTimeFormatter SUBSCRIPTION_DATE = DateTimeFormatter.ofPattern("dd.MM.yyyy, HH:mm");
+    private enum SubscriptionRefresh { INITIAL, MANUAL, AUTOMATIC }
+    private SubscriptionRefresh subscriptionRefresh;
+    private boolean showing;
+    private final Runnable refreshSubscriptionTask = () -> refresh(SubscriptionRefresh.AUTOMATIC);
     private List<Xray.Server> servers = Collections.emptyList();
     private int selected;
     private RoutePolicy policy;
+    private ServerFavorites favorites;
     private boolean busy;
     private String page = "home";
     private String message = "";
@@ -118,17 +139,20 @@ public final class MainActivity extends Activity {
     private ListView serverList;
     private Button serverPingButton;
     private Button autoServerButton;
+    private Button refreshServersButton;
+    private TextView subscriptionExpiryText;
+    private TextView subscriptionRefreshText;
     private final TunnelService.Observer tunnelObserver = new TunnelService.Observer() {
         @Override public void changed(TunnelService.State next) {
             if ("home".equals(page) || "logs".equals(page) || cookie.isEmpty()
-                    || !stoppedWarning().isEmpty()) render();
+                    || !renderedWarning.equals(stoppedWarning())) render();
             else updateServerRows();
         }
 
-        @Override public void subscriptionChanged(String session, SubscriptionCheck.Result result) {
-            if (!isDestroyed() && cookie.equals(session) && !busy && (result.sessionExpired() || result.servers() != null)) {
-                applyRefresh(session, result);
-            }
+        @Override public void subscriptionChanged(String session) {
+            if (isDestroyed() || !cookie.equals(session) || busy) return;
+            syncCatalog();
+            scheduleSubscriptionRefresh();
         }
     };
 
@@ -139,34 +163,33 @@ public final class MainActivity extends Activity {
             () -> TunnelService.requiresPhysicalNetwork() || store.protectAfterRestart());
         ping = new ProxyPingClient(this);
         policy = store.policy();
+        favorites = store.favorites();
         if (state != null) {
             page = state.getString("page", "home");
             awaitingVpnPermission = state.getBoolean("awaitingVpnPermission");
+            connectAfterPermission = state.getBoolean("connectAfterPermission");
         }
         loadSession();
     }
 
     private void loadSession() {
+        if (busy) return;
         busy = true;
         render();
         io.execute(() -> {
             SessionStore.Session saved = store.session();
-            String prior = store.selectedServer();
             runOnUiThread(() -> {
                 if (isDestroyed()) return;
                 storageUnavailable = saved.unavailable();
                 cookie = saved.cookie();
-                SubscriptionSnapshot snapshot = loadedSubscription;
-                if (!cookie.isEmpty() && snapshot != null && snapshot.session.equals(cookie)) {
-                    account = snapshot.account;
-                    servers = snapshot.servers;
-                    for (int i = 0; i < servers.size(); i++) {
-                        if (servers.get(i).fingerprint().equals(prior)) { selected = i; break; }
-                    }
-                }
                 busy = false;
-                if (cookie.isEmpty()) render();
-                else refresh();
+                syncCatalog();
+                render();
+                if (!cookie.isEmpty() && store.catalog(cookie).nextCheck() == 0) refresh(SubscriptionRefresh.INITIAL);
+                else {
+                    scheduleSubscriptionRefresh();
+                    finishVpnPermission();
+                }
             });
         });
     }
@@ -174,12 +197,13 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putString("page", page);
         state.putBoolean("awaitingVpnPermission", awaitingVpnPermission);
+        state.putBoolean("connectAfterPermission", connectAfterPermission);
         super.onSaveInstanceState(state);
     }
 
     @Override public void onBackPressed() {
         switch (page) {
-            case "ping", "logs", "about" -> show("settings");
+            case "ping", "logs", "about", "subscription" -> show("settings");
             case "account" -> show("servers");
             case "key" -> { if (cookie.isEmpty()) super.onBackPressed(); else show("account"); }
             case "servers", "routes", "settings" -> show("home");
@@ -189,18 +213,26 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
+        showing = true;
         TunnelService.observe(tunnelObserver);
         if (("home".equals(page) && !busy) || "logs".equals(page) || "ping".equals(page) || "routes".equals(page)
-                || !stoppedWarning().isEmpty()) render();
+                || !renderedWarning.equals(stoppedWarning())) render();
+        else updateSubscriptionSummary();
+        if (!busy) syncCatalog();
+        scheduleSubscriptionRefresh();
     }
 
     @Override protected void onStop() {
+        showing = false;
+        main.removeCallbacks(refreshSubscriptionTask);
         TunnelService.removeObserver(tunnelObserver);
         super.onStop();
     }
 
     @Override protected void onResume() {
         super.onResume();
+        resumed = true;
+        finishVpnPermission();
         TunnelService.recheckExpiry();
         updateObserver = new WeakReference<>(this);
         confirmInstalledUpdate();
@@ -209,6 +241,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        resumed = false;
         if (updateObserver.get() == this) {
             updateObserver.clear();
             updateMain.removeCallbacks(retryUpdate);
@@ -300,6 +333,10 @@ public final class MainActivity extends Activity {
     }
 
     private Button button(String text, int bg, int fg, Runnable click) {
+        return button(text, bg, fg, view -> click.run());
+    }
+
+    private Button button(String text, int bg, int fg, View.OnClickListener click) {
         Button view = new Button(this);
         view.setAllCaps(false);
         view.setText(text);
@@ -311,7 +348,7 @@ public final class MainActivity extends Activity {
         fill.addState(new int[]{-android.R.attr.state_enabled}, background(bg == primary ? pale : bg, 14, bg == card));
         fill.addState(new int[]{}, background(bg, 14, bg == card));
         view.setBackground(fill);
-        clickable(view, click);
+        clickable(view, () -> click.onClick(view));
         view.setTextColor(new ColorStateList(new int[][]{new int[]{-android.R.attr.state_enabled}, new int[]{}},
             new int[]{muted, fg}));
         return view;
@@ -333,6 +370,7 @@ public final class MainActivity extends Activity {
 
     private void show(String next) {
         if (next.equals(page)) return;
+        if ("key".equals(page)) keyDraft = "";
         page = next;
         message = "";
         render();
@@ -367,9 +405,16 @@ public final class MainActivity extends Activity {
         serverList = null;
         serverPingButton = null;
         autoServerButton = null;
-        updateBanner = column();
+        refreshServersButton = null;
+        subscriptionExpiryText = null;
+        subscriptionRefreshText = null;
+        if (updateBanner == null) {
+            updateBanner = column();
+            updateBanner.setVisibility(View.GONE);
+        } else if (updateBanner.getParent() instanceof ViewGroup parent) {
+            parent.removeView(updateBanner);
+        }
         updateBanner.setPadding(pageInset(), dp(6), pageInset(), 0);
-        updateBanner.setVisibility(View.GONE);
         root.addView(updateBanner, new LinearLayout.LayoutParams(-1, -2));
         scroll.setFillViewport(true);
         body = column();
@@ -377,6 +422,7 @@ public final class MainActivity extends Activity {
         boolean showServers = !cookie.isEmpty() && "servers".equals(page);
         if (showServers) {
             serverList = new ListView(this);
+            serverList.setItemsCanFocus(true);
             serverList.setDivider(null);
             serverList.setSelector(android.R.color.transparent);
             serverList.setClipToPadding(false);
@@ -391,6 +437,7 @@ public final class MainActivity extends Activity {
 
         boolean showKey = cookie.isEmpty() || "key".equals(page);
         String warning = stoppedWarning();
+        renderedWarning = warning;
         if (!warning.isEmpty() && (showKey || !"home".equals(page))) add(body, card(warning, "", pale), 0);
         if (showKey) {
             buildKey();
@@ -403,6 +450,7 @@ public final class MainActivity extends Activity {
             case "routes" -> buildRoutes();
             case "account" -> buildAccount();
             case "settings" -> buildSettings();
+            case "subscription" -> buildSubscriptionSettings();
             case "ping" -> buildPing();
             case "logs" -> buildLogs();
             case "about" -> buildAbout();
@@ -448,7 +496,7 @@ public final class MainActivity extends Activity {
         rail.addView(nav, new LinearLayout.LayoutParams(-1, -2));
         String currentTab = switch (page) {
             case "account" -> "servers";
-            case "ping", "logs", "about" -> "settings";
+            case "ping", "logs", "about", "subscription" -> "settings";
             default -> page;
         };
         for (Tab tab : Tab.values()) {
@@ -494,7 +542,9 @@ public final class MainActivity extends Activity {
         }
         if (storageUnavailable) {
             add(body, card("Хранилище ключей временно недоступно", "", pale), 12);
-            add(body, button("Повторить", primary, Color.WHITE, this::loadSession), 8);
+            Button retry = button("Повторить", primary, Color.WHITE, this::loadSession);
+            retry.setEnabled(!busy);
+            add(body, retry, 8);
             return;
         }
         EditText input = new EditText(this);
@@ -506,6 +556,13 @@ public final class MainActivity extends Activity {
         input.setSaveEnabled(false);
         input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         input.setText(keyDraft);
+        input.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence text, int start, int before, int count) {
+                keyDraft = text.toString();
+            }
+            @Override public void afterTextChanged(Editable text) {}
+        });
         input.setEnabled(!busy);
         input.setPadding(dp(14), dp(12), dp(14), dp(12));
         input.setBackground(background(card, 13, true));
@@ -540,7 +597,7 @@ public final class MainActivity extends Activity {
             case STARTING, RECONNECTING, WAITING, PROTECTING, STOPPING -> true;
             default -> false;
         };
-        boolean retrying = state == TunnelService.State.BLOCKED && TunnelService.activeServer != null;
+        boolean retrying = state == TunnelService.State.BLOCKED && TunnelService.hasConnectionRequest();
         String heading = switch (state) {
             case STARTING -> "Подключение";
             case CONNECTED -> "Подключено";
@@ -650,9 +707,10 @@ public final class MainActivity extends Activity {
 
     private void buildServers() {
         title("Серверы", "Выберите, через какой сервер подключаться.");
-        var key = card("Ключ доступа", account == null ? "Один ключ для всех серверов" : account.description(), card);
+        var key = card("Ключ доступа", account == null ? "Один ключ для всех серверов" : subscriptionStatus(account), card);
         clickable(key, () -> show("account"));
         add(body, key, 12);
+        buildSubscriptionSummary();
 
         var automatic = column();
         automatic.setPadding(dp(14), dp(12), dp(14), dp(12));
@@ -664,7 +722,16 @@ public final class MainActivity extends Activity {
         autoTitleLayout.leftMargin = dp(10);
         autoHeading.addView(autoTitle, autoTitleLayout);
         automatic.addView(autoHeading);
-        add(automatic, text("Проверим задержку через каждый сервер и выберем самый быстрый из ответивших.", 13, muted, false), 6);
+        add(automatic, text("Выбирает сервер с наименьшей задержкой по результатам пинга.", 13, muted, false), 6);
+        Switch onlyFavorites = toggle("Только избранные серверы при автовыборе", favorites.autoOnly());
+        onlyFavorites.setText(getString(R.string.server_favorites_only));
+        onlyFavorites.setTextColor(ink);
+        onlyFavorites.setOnCheckedChangeListener((control, checked) ->
+            saveFavorites(new ServerFavorites(favorites.fingerprints(), checked), true));
+        add(automatic, onlyFavorites, 4);
+        if (favorites.autoOnly() && favorites.autoCandidates(servers).isEmpty()) {
+            add(automatic, text("Отметьте сервер звёздочкой, чтобы выбрать его автоматически.", 13, muted, false), 4);
+        }
         autoServerButton = button("", primary, Color.WHITE, () -> {
             if (pingRun != null && pingRun.automatic) { cancelPing(); renderPingProgress(); }
             else startPing(true, true);
@@ -695,13 +762,11 @@ public final class MainActivity extends Activity {
         if (servers.isEmpty() && account != null && !account.active()) {
             add(footer, button("Открыть личный кабинет", primary, Color.WHITE, this::openCabinet), 10);
         }
-        Button refresh = button("Обновить серверы", card, accent, this::refresh);
-        refresh.setEnabled(!busy);
-        add(footer, refresh, 10);
         serverList.addFooterView(footer, null, false);
+        List<Xray.Server> displayed = favorites.displayOrder(servers);
         serverList.setAdapter(new BaseAdapter() {
-            @Override public int getCount() { return servers.size(); }
-            @Override public Xray.Server getItem(int position) { return servers.get(position); }
+            @Override public int getCount() { return displayed.size(); }
+            @Override public Xray.Server getItem(int position) { return displayed.get(position); }
             @Override public long getItemId(int position) { return position; }
             @Override public View getView(int position, View reusable, ViewGroup parent) {
                 ServerRow row = reusable instanceof ServerRow existing ? existing : new ServerRow();
@@ -709,26 +774,72 @@ public final class MainActivity extends Activity {
                 return row;
             }
         });
-        serverList.setOnItemClickListener((parent, view, position, id) -> {
-            int chosen = position - serverList.getHeaderViewsCount();
-            if (!canChooseServer() || chosen < 0 || chosen >= servers.size()) return;
-            if (pingRun != null && pingRun.automatic) cancelPing();
-            selectServer(chosen);
-            updateServerRows();
-        });
+    }
+
+    private void buildSubscriptionSummary() {
+        var summary = column();
+        summary.setBackground(background(card, 16, true));
+        summary.setPadding(dp(14), dp(12), dp(14), dp(12));
+        summary.addView(text("Истечение подписки", 13, muted, false));
+        subscriptionExpiryText = text("", 16, ink, true);
+        add(summary, subscriptionExpiryText, 2);
+        add(summary, text("Последнее обновление", 13, muted, false), 8);
+        subscriptionRefreshText = text("", 16, ink, true);
+        add(summary, subscriptionRefreshText, 2);
+        refreshServersButton = button(getString(R.string.subscription_refresh_servers), pale, accent,
+            () -> refresh(SubscriptionRefresh.MANUAL));
+        add(summary, refreshServersButton, 10);
+        updateSubscriptionSummary();
+        add(body, summary, 10);
+    }
+
+    private void updateSubscriptionSummary() {
+        if (subscriptionExpiryText == null) return;
+        SessionStore.SubscriptionDates dates = store.subscriptionDates();
+        subscriptionExpiryText.setText(formatSubscriptionDate(dates.expiresAt()));
+        subscriptionRefreshText.setText(formatSubscriptionDate(
+            dates.refreshedAt() > 0 ? Instant.ofEpochMilli(dates.refreshedAt()) : null));
+        refreshServersButton.setEnabled(!busy && subscriptionRefresh == null);
+        refreshServersButton.setText(subscriptionRefresh == SubscriptionRefresh.MANUAL
+            ? R.string.subscription_refreshing : R.string.subscription_refresh_servers);
+    }
+
+    private String formatSubscriptionDate(Instant value) {
+        if (value != null) {
+            try { return SUBSCRIPTION_DATE.format(value.atZone(ZoneId.systemDefault())); }
+            catch (DateTimeException invalid) { }
+        }
+        return getString(R.string.subscription_date_unknown);
+    }
+
+    private void saveFavorites(ServerFavorites updated, boolean autoScopeChanged) {
+        if (autoScopeChanged && pingRun != null && pingRun.automatic) cancelPing();
+        favorites = updated;
+        store.favorites(updated);
+        render();
+    }
+
+    private void chooseServer(Xray.Server server) {
+        int index = Xray.serverIndex(servers, server.fingerprint());
+        if (!canChooseServer() || index < 0) return;
+        if (pingRun != null && pingRun.automatic) cancelPing();
+        selectServer(index);
+        updateServerRows();
     }
 
     private boolean canChooseServer() {
         return !busy && !awaitingVpnPermission && !TunnelService.connectQueued() && !TunnelService.stopQueued()
-            && TunnelService.state != TunnelService.State.STOPPING;
+            && TunnelService.state != TunnelService.State.STOPPING
+            && (!TunnelService.hasConnectionRequest() || TunnelService.activeServer != null);
     }
 
-    private void selectServer(int chosen) {
-        if (chosen == selected) return;
-        selected = chosen;
+    private boolean selectServer(int chosen) {
         Xray.Server server = servers.get(chosen);
+        Xray.Server active = TunnelService.activeServer;
+        if (active != null && !active.fingerprint().equals(server.fingerprint()) && !requestTunnel(server)) return false;
+        selected = chosen;
         saveSelected(cookie, server.fingerprint());
-        if (TunnelService.activeServer != null) startTunnel();
+        return true;
     }
 
     private String serverMeta(Xray.Server server) {
@@ -740,9 +851,12 @@ public final class MainActivity extends Activity {
 
     private final class ServerRow extends LinearLayout {
         private final LinearLayout panel;
+        private final LinearLayout selection;
         private final TextView name;
         private final TextView description;
         private final TextView status;
+        private final FrameLayout favoriteButton;
+        private final VpnIcon star;
         private Xray.Server server;
 
         ServerRow() {
@@ -751,16 +865,20 @@ public final class MainActivity extends Activity {
             setPadding(pageInset(), dp(4), pageInset(), dp(4));
             setMinimumHeight(dp(64));
             panel = row();
-            panel.setPadding(dp(12), dp(10), dp(12), dp(10));
+            panel.setPadding(dp(12), dp(10), dp(8), dp(10));
+            selection = row();
+            selection.setMinimumHeight(dp(48));
+            clickable(selection, () -> chooseServer(server));
+            panel.addView(selection, new LinearLayout.LayoutParams(0, -2, 1));
             var globe = new FrameLayout(MainActivity.this);
             globe.setBackground(background(pale, 12, false));
             globe.addView(new VpnIcon(MainActivity.this, Glyph.GLOBE, accent),
                 new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
-            panel.addView(globe, new LinearLayout.LayoutParams(dp(36), dp(36)));
+            selection.addView(globe, new LinearLayout.LayoutParams(dp(36), dp(36)));
             var copy = column();
             var copyLayout = new LinearLayout.LayoutParams(0, -2, 1);
             copyLayout.leftMargin = dp(10);
-            panel.addView(copy, copyLayout);
+            selection.addView(copy, copyLayout);
             name = text("", 16, ink, true);
             name.setMaxLines(2);
             name.setEllipsize(TextUtils.TruncateAt.END);
@@ -769,6 +887,15 @@ public final class MainActivity extends Activity {
             copy.addView(name);
             add(copy, description, 2);
             add(copy, status, 4);
+            favoriteButton = new FrameLayout(MainActivity.this);
+            star = new VpnIcon(MainActivity.this, Glyph.STAR, accent);
+            favoriteButton.addView(star, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
+            clickable(favoriteButton, () -> {
+                if (server != null && Xray.serverIndex(servers, server.fingerprint()) >= 0) {
+                    saveFavorites(favorites.toggled(server), favorites.autoOnly());
+                }
+            });
+            panel.addView(favoriteButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
             addView(panel, new LayoutParams(-1, -2));
         }
 
@@ -776,28 +903,39 @@ public final class MainActivity extends Activity {
             server = value;
             name.setText(value.name());
             description.setText(serverMeta(value));
+            boolean favorite = favorites.contains(value);
+            favoriteButton.setSelected(favorite);
+            favoriteButton.setContentDescription(getString(favorite ? R.string.server_favorite_remove
+                : R.string.server_favorite_add, value.name()));
+            star.setGlyph(favorite ? Glyph.STAR_FILLED : Glyph.STAR);
             updatePing();
         }
 
         void updatePing() {
             if (server == null || servers.isEmpty()) return;
             boolean chosen = server.fingerprint().equals(servers.get(selected).fingerprint());
-            if (panel.getBackground() == null || isSelected() != chosen) {
+            if (panel.getBackground() == null || selection.isSelected() != chosen) {
                 panel.setBackground(background(chosen ? pale : card, 16, true));
-                setSelected(chosen);
+                selection.setSelected(chosen);
             }
             Integer delay = pingResults.get(server.fingerprint());
-            String availability = delay == null ? pingRun != null && pingRun.targets.contains(server) ? "Проверяем…" : "Пинг не измерен"
+            String availability = delay == null ? pingRun != null && pingRun.targets.stream()
+                .anyMatch(target -> target.fingerprint().equals(server.fingerprint())) ? "Проверяем…" : "Пинг не измерен"
                 : delay > 0 ? getString(R.string.server_latency, delay) : pingLabel(delay);
             status.setText(chosen ? getString(R.string.server_selected_status, availability) : availability);
             status.setTextColor(delay != null && delay > 0 ? success : delay != null ? danger : chosen ? accent : muted);
         }
     }
 
+    private static String subscriptionStatus(LizercoolApi.Account account) {
+        if ("active".equals(account.status()) && !account.blocked()) return "Подписка активна по последней проверке";
+        return account.description();
+    }
+
     private void buildAccount() {
         title("Ключ доступа", "");
         add(body, card("Подключён один ключ", account == null ? "Список серверов загружается по этому ключу." :
-            account.description(), pale), 14);
+            subscriptionStatus(account), pale), 14);
         add(body, button("Заменить ключ", card, accent, () -> show("key")), 10);
         add(body, button("Личный кабинет", card, accent, this::openCabinet), 10);
         add(body, button("Выйти", card, accent, this::signOut), 10);
@@ -808,7 +946,7 @@ public final class MainActivity extends Activity {
         title("О приложении", "");
         String version = versionName();
         add(body, card(version.isEmpty() ? "Lizercool" : "Lizercool · " + version,
-            "VPN-клиент · Xray-core · VLESS REALITY", pale), 14);
+            "VPN-клиент · Xray-core", pale), 14);
         if (updatesEnabled()) {
             add(body, button("Проверить обновления", card, accent, () -> checkForUpdate(true)), 10);
         }
@@ -821,7 +959,7 @@ public final class MainActivity extends Activity {
 
     private void checkForUpdate(boolean manual) {
         if (updateBusy || updatePhase == UpdatePhase.INSTALLING) {
-            if (manual) {
+            if (manual && updateDismissed) {
                 updateDismissed = false;
                 renderUpdateBanner();
             }
@@ -833,9 +971,10 @@ public final class MainActivity extends Activity {
             return;
         }
         var preferences = getSharedPreferences("updates", MODE_PRIVATE);
+        boolean restoreCached = !updateCacheChecked && UpdateApk.hasCachedUpdate(preferences);
         long elapsed = SystemClock.elapsedRealtime();
         long last = preferences.getLong("last_successful_check", -1);
-        if (!updateSchedule.canCheck(manual, last, System.currentTimeMillis(), elapsed)) {
+        if (!restoreCached && !updateSchedule.canCheck(manual, last, System.currentTimeMillis(), elapsed)) {
             long remaining = updateSchedule.retryDelay(elapsed);
             if (remaining > 0) {
                 updateMain.removeCallbacks(retryUpdate);
@@ -843,7 +982,7 @@ public final class MainActivity extends Activity {
             }
             return;
         }
-        if (!manual && updatePhase != UpdatePhase.IDLE && updatePhase != UpdatePhase.AVAILABLE) return;
+        if (!manual && !restoreCached && updatePhase != UpdatePhase.IDLE && updatePhase != UpdatePhase.AVAILABLE) return;
         updateMain.removeCallbacks(retryUpdate);
         updateBusy = true;
         if (manual) {
@@ -853,17 +992,22 @@ public final class MainActivity extends Activity {
         }
         String installed = versionName();
         boolean arm64 = Build.SUPPORTED_ABIS.length > 0 && "arm64-v8a".equals(Build.SUPPORTED_ABIS[0]);
+        Context context = getApplicationContext();
         updateIo.execute(() -> {
             try {
-                GitHubUpdates.Release release = GitHubUpdates.latest(installed, arm64);
+                var cached = restoreCached ? UpdateApk.restore(context, preferences, installed, arm64) : null;
+                var release = cached != null ? cached : GitHubUpdates.latest(installed, arm64);
+                boolean ready = cached != null || (release != null && UpdateApk.reuse(context, release));
+                if (ready && cached == null) UpdateApk.remember(preferences, release);
                 updateMain.post(() -> {
-                    preferences.edit().remove("last_check").putLong("last_successful_check", System.currentTimeMillis()).apply();
-                    updateSchedule.succeeded();
+                    updateCacheChecked = true;
+                    long persisted = updateSchedule.succeeded(System.currentTimeMillis(), release != null);
+                    preferences.edit().remove("last_check").putLong("last_successful_check", persisted).apply();
                     updateBusy = false;
                     if (release != null) {
                         if (!release.equals(updateOffer)) updateDismissed = false;
                         updateOffer = release;
-                        updatePhase = UpdatePhase.AVAILABLE;
+                        updatePhase = ready ? UpdatePhase.READY : UpdatePhase.AVAILABLE;
                         updateStatus = "";
                     } else {
                         updateOffer = null;
@@ -874,6 +1018,7 @@ public final class MainActivity extends Activity {
                 });
             } catch (Exception e) {
                 updateMain.post(() -> {
+                    updateCacheChecked = true;
                     updateBusy = false;
                     updateSchedule.failed(SystemClock.elapsedRealtime());
                     if (manual) updateStatus = "Не удалось проверить обновления GitHub";
@@ -893,6 +1038,13 @@ public final class MainActivity extends Activity {
 
     private void renderUpdateBanner() {
         if (updateBanner == null || isFinishing()) return;
+        var current = new UpdateBannerState(updatePhase, updateOffer, updateStatus,
+            updateBusy, updateDismissed, store.dark());
+        if (current.equals(renderedUpdateBanner)) {
+            refreshDownloadProgress();
+            return;
+        }
+        renderedUpdateBanner = current;
         updateBanner.removeAllViews();
         updateProgress = null;
         updateProgressLabel = null;
@@ -905,6 +1057,7 @@ public final class MainActivity extends Activity {
         panel.setBackground(background(pale, 16, false));
         panel.setPadding(dp(12), dp(4), dp(8), dp(7));
         var heading = row();
+        heading.setMinimumHeight(dp(48));
         Glyph icon = switch (updatePhase) {
             case INSTALLED -> Glyph.CHECK;
             case DOWNLOAD_ERROR, INSTALL_ERROR -> Glyph.ALERT;
@@ -918,7 +1071,8 @@ public final class MainActivity extends Activity {
         String version = updateOffer == null ? "" : updateOffer.version();
         String caption = updateBusy && !updateStatus.isEmpty() ? updateStatus : switch (updatePhase) {
             case AVAILABLE -> "Доступна версия " + version;
-            case DOWNLOADING -> "Загрузка " + version;
+            case DOWNLOADING -> "Обновление до версии " + version;
+            case VERIFYING -> "Проверяем APK и подпись";
             case READY -> "Версия " + version + " готова к установке";
             case INSTALLING -> "Ожидаем подтверждение Android";
             case INSTALLED -> "Установлена версия " + versionName();
@@ -932,19 +1086,25 @@ public final class MainActivity extends Activity {
         if (!updateBusy && !updateStatus.isEmpty() && updatePhase != UpdatePhase.IDLE) {
             add(copy, text(updateStatus, 12, muted, false), 3);
         }
-        heading.addView(iconButton(Glyph.CLOSE, "Скрыть уведомление об обновлении", () -> {
-            updateDismissed = true;
-            renderUpdateBanner();
-        }));
+        if (updatePhase != UpdatePhase.DOWNLOADING && updatePhase != UpdatePhase.VERIFYING) {
+            heading.addView(iconButton(Glyph.CLOSE, "Скрыть уведомление об обновлении", () -> {
+                updateDismissed = true;
+                renderUpdateBanner();
+            }));
+        }
         panel.addView(heading);
-        if (updatePhase == UpdatePhase.DOWNLOADING) {
+        if (updatePhase == UpdatePhase.DOWNLOADING || updatePhase == UpdatePhase.VERIFYING) {
+            var tracker = column();
+            tracker.setGravity(Gravity.CENTER_VERTICAL);
+            tracker.setMinimumHeight(dp(48));
             updateProgressLabel = text("", 12, muted, false);
-            add(panel, updateProgressLabel, 0);
+            tracker.addView(updateProgressLabel);
             updateProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
             updateProgress.setProgressTintList(ColorStateList.valueOf(accent));
             updateProgress.setMax(100);
             updateProgress.setContentDescription("Прогресс загрузки обновления");
-            add(panel, updateProgress, 4);
+            add(tracker, updateProgress, 4);
+            panel.addView(tracker);
             refreshDownloadProgress();
         } else if (!updateBusy && updateOffer != null) {
             switch (updatePhase) {
@@ -962,19 +1122,24 @@ public final class MainActivity extends Activity {
 
     private void refreshDownloadProgress() {
         if (updateProgress == null || updateProgressLabel == null) return;
+        if (updateProgress.getProgress() == updatePercent && updateProgressLabel.length() > 0) return;
         updateProgress.setProgress(updatePercent);
-        updateProgressLabel.setText(updatePercent == 100 ? "Проверяем APK и подпись…" : updatePercent + "%");
+        updateProgressLabel.setText(getString(R.string.update_progress_percent, updatePercent));
     }
 
-    private void downloadUpdate() {
-        if (updateBusy || updateOffer == null) return;
+    private void downloadUpdate(View source) {
+        if (!source.isEnabled() || !source.isAttachedToWindow() || updateBusy || updateOffer == null ||
+                (updatePhase != UpdatePhase.AVAILABLE && updatePhase != UpdatePhase.DOWNLOAD_ERROR)) return;
+        source.setEnabled(false);
         GitHubUpdates.Release release = updateOffer;
         updateBusy = true;
         updatePhase = UpdatePhase.DOWNLOADING;
+        updateDismissed = false;
         updatePercent = 0;
         updateStatus = "";
         renderUpdateBanner();
         Context context = getApplicationContext();
+        var preferences = getSharedPreferences("updates", MODE_PRIVATE);
         updateIo.execute(() -> {
             try {
                 int[] published = {0};
@@ -985,9 +1150,13 @@ public final class MainActivity extends Activity {
                     updateMain.post(() -> {
                         updatePercent = percent;
                         MainActivity activity = updateObserver.get();
-                        if (activity != null) activity.refreshDownloadProgress();
+                        if (percent == 100) {
+                            updatePhase = UpdatePhase.VERIFYING;
+                            refreshUpdateView();
+                        } else if (activity != null) activity.refreshDownloadProgress();
                     });
                 });
+                UpdateApk.remember(preferences, release);
                 updateMain.post(() -> {
                     updateBusy = false;
                     updatePhase = UpdatePhase.READY;
@@ -1008,6 +1177,7 @@ public final class MainActivity extends Activity {
 
     private void installUpdate() {
         if (updateOffer == null || updateBusy || updatePhase == UpdatePhase.INSTALLING) return;
+        if (requireUpdateDownload()) return;
         var preferences = getSharedPreferences("updates", MODE_PRIVATE);
         try {
             if (!getPackageManager().canRequestPackageInstalls()) {
@@ -1032,11 +1202,21 @@ public final class MainActivity extends Activity {
         renderUpdateBanner();
     }
 
+    private boolean requireUpdateDownload() {
+        if (updateOffer == null || UpdateApk.isDownloaded(this, updateOffer)) return false;
+        updatePhase = UpdatePhase.DOWNLOAD_ERROR;
+        updateStatus = "Файл обновления удалён из кэша. Скачайте его снова.";
+        updateDismissed = false;
+        renderUpdateBanner();
+        return true;
+    }
+
     private boolean confirmInstalledUpdate() {
         var preferences = getSharedPreferences("updates", MODE_PRIVATE);
         String expected = preferences.getString("installing_version", "");
         if (expected.isEmpty() || !expected.equals(versionName())) return false;
         preferences.edit().remove("installing_version").apply();
+        UpdateApk.forget(preferences);
         updatePhase = UpdatePhase.INSTALLED;
         updateOffer = null;
         updateDismissed = false;
@@ -1046,10 +1226,57 @@ public final class MainActivity extends Activity {
 
     private void buildSettings() {
         title("Настройки", "");
-        settingsEntry("Пинг", "GET через выбранный прокси", "ping");
+        settingsEntry("Подписка", store.autoRefreshSubscription() ? "Автообновление включено" : "Автообновление выключено",
+            "subscription");
+        settingsEntry("Пинг", store.pingEndpoint().label, "ping");
         settingsEntry("Логи", "События подключения и проверки", "logs");
         settingsEntry("О приложении", "Версия и личный кабинет", "about");
-        add(body, button("Системные настройки VPN", card, accent, this::openSystemVpnSettings), 12);
+        add(body, button("Добавить плитку VPN", card, accent, this::addVpnTile), 12);
+        add(body, button("Системные настройки VPN", card, accent, this::openSystemVpnSettings), 10);
+    }
+
+    private void buildSubscriptionSettings() {
+        settingsBack();
+        title("Подписка", "");
+        Switch automatic = toggle("Автообновление серверов", store.autoRefreshSubscription());
+        automatic.setText(R.string.subscription_auto_refresh);
+        automatic.setTextColor(ink);
+        automatic.setPadding(dp(14), 0, dp(12), 0);
+        automatic.setBackground(background(card, 16, true));
+        automatic.setOnCheckedChangeListener((control, enabled) -> {
+            store.autoRefreshSubscription(enabled);
+            scheduleSubscriptionRefresh();
+        });
+        add(body, automatic, 14);
+        add(body, text("Список обновляется раз в 6 часов, пока приложение открыто, и во время работы VPN.",
+            14, muted, false), 8);
+    }
+
+    private void addVpnTile() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            StatusBarManager bar = getSystemService(StatusBarManager.class);
+            if (bar != null) {
+                bar.requestAddTileService(new ComponentName(this, VpnTileService.class), getString(R.string.vpn_tile_label),
+                    Icon.createWithResource(this, R.drawable.ic_vpn_tile), getMainExecutor(), result -> {
+                        if (isDestroyed()) return;
+                        if (result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED) {
+                            Toast.makeText(this, "Плитка добавлена", Toast.LENGTH_SHORT).show();
+                        } else if (result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) {
+                            Toast.makeText(this, "Плитка уже в шторке", Toast.LENGTH_SHORT).show();
+                        } else if (result != StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_NOT_ADDED) {
+                            showTileInstructions();
+                        }
+                    });
+                return;
+            }
+        }
+        showTileInstructions();
+    }
+
+    private void showTileInstructions() {
+        dialogBuilder().setTitle("Плитка Lizercool VPN")
+            .setMessage("Откройте шторку, нажмите «Изменить» и перетащите Lizercool VPN в быстрые настройки.")
+            .setPositiveButton("Понятно", null).show();
     }
 
     private String versionName() {
@@ -1075,24 +1302,32 @@ public final class MainActivity extends Activity {
 
     private void buildPing() {
         settingsBack();
-        title("Пинг", "HTTPS GET к Cloudflare generate_204 через прокси.");
-        if (servers.isEmpty()) {
-            add(body, card("Серверы недоступны", "Обновите список серверов из подписки.", card), 14);
-            add(body, button("Серверы", card, accent, () -> show("servers")), 10);
-            return;
+        title("Пинг", "Выберите адрес для замеров. Запросы HTTPS GET идут через прокси.");
+        var choices = new RadioGroup(this);
+        choices.setOrientation(RadioGroup.VERTICAL);
+        choices.setBackground(background(card, 16, true));
+        choices.setPadding(dp(12), dp(6), dp(12), dp(6));
+        PingEndpoint selectedEndpoint = store.pingEndpoint();
+        for (PingEndpoint endpoint : PingEndpoint.values()) {
+            var choice = new RadioButton(this);
+            choice.setId(View.generateViewId());
+            choice.setTag(endpoint);
+            choice.setText(getString(R.string.ping_endpoint_option, endpoint.label, endpoint.url()));
+            choice.setTextSize(14);
+            choice.setTextColor(ink);
+            choice.setButtonTintList(ColorStateList.valueOf(accent));
+            choice.setMinHeight(dp(58));
+            choices.addView(choice, new RadioGroup.LayoutParams(-1, -2));
+            if (endpoint == selectedEndpoint) choices.check(choice.getId());
         }
-        Xray.Server server = servers.get(selected);
-        add(body, card(server.name(), "Выбранный сервер", pale), 14);
-        Integer delay = pingResults.get(server.fingerprint());
-        String detail = pingRun != null && !pingRun.all ? "Отправляем GET…" :
-            delay == null ? "Готов к проверке" : pingLabel(delay);
-        var result = card(detail, "", card);
-        result.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        add(body, result, 10);
-        Button start = button("Измерить пинг", primary, Color.WHITE, () -> startPing(false));
-        start.setEnabled(canPing() && pingRun == null);
-        add(body, start, 12);
-        add(body, allPingButton(), 8);
+        choices.setOnCheckedChangeListener((group, id) -> {
+            View choice = group.findViewById(id);
+            if (choice == null || !(choice.getTag() instanceof PingEndpoint endpoint) || endpoint == store.pingEndpoint()) return;
+            cancelPing();
+            pingResults.clear();
+            store.pingEndpoint(endpoint);
+        });
+        add(body, choices, 14);
     }
 
     private Button allPingButton() {
@@ -1113,7 +1348,8 @@ public final class MainActivity extends Activity {
     private void updateAutoServerButton() {
         if (autoServerButton == null) return;
         boolean running = pingRun != null && pingRun.automatic;
-        autoServerButton.setEnabled(running || (canPing() && canChooseServer() && pingRun == null));
+        boolean hasCandidates = !favorites.autoCandidates(servers).isEmpty();
+        autoServerButton.setEnabled(running || (canPing() && canChooseServer() && pingRun == null && hasCandidates));
         autoServerButton.setText(running ? "Проверка " + pingCompleted + " из " + pingRun.targets.size() + " · Отменить"
             : "Выбрать автоматически");
     }
@@ -1123,25 +1359,52 @@ public final class MainActivity extends Activity {
         return delay == null ? "" : " · " + pingLabel(delay);
     }
 
-    private boolean canPing() { return account != null && account.active() && !servers.isEmpty(); }
+    private boolean canPing() { return !busy && account != null && account.lease() != null && !servers.isEmpty(); }
 
     private void startPing(boolean all) { startPing(all, false); }
 
     private void startPing(boolean all, boolean automatic) {
         if (pingRun != null || !canPing() || automatic && !canChooseServer()) return;
-        List<Xray.Server> targets = all ? new ArrayList<>(servers) : Collections.singletonList(servers.get(selected));
-        pingRun = new PingRun(cookie, targets, all, automatic);
+        List<Xray.Server> targets = all ? new ArrayList<>(automatic ? favorites.autoCandidates(servers) : servers)
+            : Collections.singletonList(servers.get(selected));
+        if (targets.isEmpty()) return;
+        pingRun = new PingRun(cookie, targets, all, automatic, store.pingEndpoint());
         pingCompleted = 0;
         if (all) main.postDelayed(pingDeadline, PING_ALL_TIMEOUT_MS);
         for (var server : targets) pingResults.remove(server.fingerprint());
         if (all && !"servers".equals(page)) show("servers");
         else renderPingProgress();
-        nextPingGroup(pingRun);
+        authorizePing(pingRun);
+    }
+
+    private void authorizePing(PingRun run) {
+        String retained = run.targets.size() == 1 ? run.targets.get(0).fingerprint() : store.selectedServer();
+        SubscriptionCheck.request(api, store, run.session, retained, false, result -> {
+            TunnelService.subscriptionRefreshed(run.session, retained, result);
+            runOnUiThread(() -> {
+                if (isDestroyed() || !cookie.equals(run.session)) return;
+                syncCatalog();
+                scheduleSubscriptionRefresh();
+                if (pingRun != run) return;
+                long now = SystemClock.elapsedRealtime();
+                if (!result.authorizesProbes(run.targets.subList(pingCompleted, run.targets.size()), now)) {
+                    for (int i = pingCompleted; i < run.targets.size(); i++) {
+                        pingResults.put(run.targets.get(i).fingerprint(), ProxyPingService.ERROR);
+                    }
+                    cancelPing();
+                    VpnLog.add(VpnLog.Event.PING_FAILED);
+                    renderPingProgress();
+                    return;
+                }
+                pingLease = result.account().lease();
+                nextPingGroup(run);
+            });
+        });
     }
 
     private void nextPingGroup(PingRun run) {
-        if (!canPing()) {
-            cancelPing();
+        if (!pingLease.validAt(SystemClock.elapsedRealtime())) {
+            authorizePing(run);
             return;
         }
         var configs = new ArrayList<String>();
@@ -1154,7 +1417,7 @@ public final class MainActivity extends Activity {
         }
         var network = TunnelService.upstreamNetwork();
         if (network == null) network = api.physicalNetwork();
-        ping.start(network, configs, tunnelActive(), account.lease().deadline(), delays -> {
+        ping.start(network, configs, run.endpoint, tunnelActive(), pingLease.deadline(), delays -> {
             if (isDestroyed() || pingRun != run || !cookie.equals(run.session)) return;
             for (int delay : delays) {
                 Xray.Server tested = run.targets.get(pingCompleted++);
@@ -1169,7 +1432,7 @@ public final class MainActivity extends Activity {
             } else {
                 nextPingGroup(run);
             }
-            if ("home".equals(page) || "servers".equals(page) || "ping".equals(page) || "logs".equals(page)) {
+            if ("home".equals(page) || "servers".equals(page) || "logs".equals(page)) {
                 renderPingProgress();
             }
         });
@@ -1183,8 +1446,7 @@ public final class MainActivity extends Activity {
             if (delay != null) currentRun.put(server.fingerprint(), delay);
         }
         int best = Xray.fastestReachable(servers, currentRun, selected);
-        if (best >= 0 && canChooseServer()) {
-            selectServer(best);
+        if (best >= 0 && canChooseServer() && selectServer(best)) {
             Xray.Server server = servers.get(best);
             Toast.makeText(this, "Выбран сервер «" + server.name() + "» · " + currentRun.get(server.fingerprint()) + " мс",
                 Toast.LENGTH_SHORT).show();
@@ -1195,6 +1457,7 @@ public final class MainActivity extends Activity {
 
     private void cancelPing() {
         pingRun = null;
+        pingLease = null;
         main.removeCallbacks(pingDeadline);
         ping.cancel();
     }
@@ -1395,7 +1658,7 @@ public final class MainActivity extends Activity {
             fieldName.setVisibility(kind == RoutePolicy.Kind.LAN ? View.GONE : View.VISIBLE);
             value.setVisibility(kind == RoutePolicy.Kind.LAN ? View.GONE : View.VISIBLE);
             lane.setVisibility(kind == RoutePolicy.Kind.LAN ? View.VISIBLE : View.GONE);
-            lane.setText("Частные и link-local адреса IPv4 и IPv6.");
+            lane.setText(R.string.route_local_networks_hint);
             lane.setTextColor(muted);
             value.setHint(kind.example);
             value.setError(null);
@@ -1471,8 +1734,8 @@ public final class MainActivity extends Activity {
     }
 
     private void connect() {
-        if (awaitingVpnPermission || TunnelService.connectQueued() || TunnelService.stopQueued()
-                || TunnelService.activeServer != null) return;
+        if (busy || awaitingVpnPermission || TunnelService.connectQueued() || TunnelService.stopQueued()
+                || TunnelService.hasConnectionRequest()) return;
         if (servers.isEmpty() || account == null || account.lease() == null) {
             page = "servers";
             message = "Сначала подключите активную подписку.";
@@ -1505,8 +1768,7 @@ public final class MainActivity extends Activity {
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == NOTIFICATIONS_PERMISSION) {
-            awaitingVpnPermission = false;
-            connect();
+            resumeVpnPermission();
         }
     }
 
@@ -1517,37 +1779,48 @@ public final class MainActivity extends Activity {
                 getSharedPreferences("updates", MODE_PRIVATE).edit().remove("installing_version").apply();
                 updatePhase = UpdatePhase.INSTALL_ERROR;
                 updateStatus = "Текущая версия осталась прежней. Можно повторить установку.";
+                if (requireUpdateDownload()) return;
             }
             updateDismissed = false;
             renderUpdateBanner();
             return;
         }
         if (request != VPN_PERMISSION) return;
-        awaitingVpnPermission = false;
-        if (result == RESULT_OK) {
-            startTunnel();
-        } else {
+        if (result == RESULT_OK) resumeVpnPermission();
+        else {
+            awaitingVpnPermission = false;
             message = "Для подключения разрешите Lizercool создать VPN в настройках Android.";
             render();
         }
     }
 
+    private void resumeVpnPermission() {
+        awaitingVpnPermission = true;
+        connectAfterPermission = true;
+        finishVpnPermission();
+    }
+
+    private void finishVpnPermission() {
+        if (!resumed || busy || !connectAfterPermission || subscriptionRefresh == SubscriptionRefresh.INITIAL) return;
+        connectAfterPermission = false;
+        awaitingVpnPermission = false;
+        if (!cookie.isEmpty()) connect();
+    }
+
     private void startTunnel() {
-        if (servers.isEmpty() || account == null || account.lease() == null
-                || !TunnelService.request(servers.get(selected), policy, cookie)) {
-            if ("home".equals(page)) render();
-            return;
-        }
-        try {
-            startForegroundService(new Intent(this, TunnelService.class).setAction(TunnelService.CONNECT));
-        } catch (IllegalStateException | SecurityException unavailable) {
-            TunnelService.cancelUnsentConnect();
-            message = "Android не запустил VPN. Повторите попытку.";
-            render();
-            return;
-        }
+        if (!servers.isEmpty() && account != null && account.lease() != null) requestTunnel(servers.get(selected));
         if ("home".equals(page)) render();
         else updateServerRows();
+    }
+
+    private boolean requestTunnel(Xray.Server server) {
+        try {
+            return TunnelService.connect(this, server, policy, cookie);
+        } catch (IllegalStateException | SecurityException unavailable) {
+            message = "Android не запустил VPN. Повторите попытку.";
+            render();
+            return false;
+        }
     }
 
     private void disconnect() {
@@ -1555,11 +1828,9 @@ public final class MainActivity extends Activity {
             openSystemVpnSettings();
             return;
         }
-        if (!TunnelService.queueStop()) return;
         try {
-            startService(new Intent(this, TunnelService.class).setAction(TunnelService.STOP));
+            if (!TunnelService.disconnect(this)) return;
         } catch (IllegalStateException | SecurityException unavailable) {
-            TunnelService.cancelUnsentStop();
             message = "Android не принял запрос на отключение.";
         }
         render();
@@ -1567,6 +1838,7 @@ public final class MainActivity extends Activity {
 
     private void acceptKey(String key) {
         if (busy) return;
+        forgetPings();
         keyDraft = key;
         String old = cookie;
         busy = true;
@@ -1594,9 +1866,10 @@ public final class MainActivity extends Activity {
                 if (!old.isEmpty() && list.isEmpty()) throw new LizercoolApi.Failure(0, next.description());
                 stage = SubscriptionCheck.SignInStage.SAVE_SESSION;
                 store.replaceSession(old, candidate);
-                if (!old.isEmpty()) TunnelService.invalidateSession(old, "Ключ доступа изменён");
+                if (!old.isEmpty() && !old.equals(candidate)) TunnelService.invalidateSession(old, "Ключ доступа изменён");
                 String saved = candidate;
-                loadedSubscription = new SubscriptionSnapshot(saved, next, list);
+                var signedIn = new SubscriptionCheck.Result(next, !list.isEmpty() || next.revoked() ? list : null, false, notice);
+                store.recordSubscription(saved, signedIn, "", true, SystemClock.elapsedRealtime());
                 if (!list.isEmpty()) store.selectedServer(saved, list.get(0).fingerprint());
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
@@ -1607,67 +1880,97 @@ public final class MainActivity extends Activity {
                     servers = list;
                     selected = 0;
                     busy = false;
+                    subscriptionRefresh = null;
                     page = next.active() && !list.isEmpty() ? "home" : "servers";
                     message = resultMessage;
                     render();
+                    scheduleSubscriptionRefresh();
                 });
-                if (!old.isEmpty()) try { api.logout(old); } catch (Exception ignored) {}
+                if (!old.isEmpty() && !old.equals(saved)) try { api.logout(old); } catch (Exception ignored) {}
             } catch (Exception | LinkageError failure) {
-                if (!candidate.isEmpty()) try { api.logout(candidate); } catch (Exception ignored) {}
+                if (!candidate.isEmpty() && !candidate.equals(old)) try { api.logout(candidate); } catch (Exception ignored) {}
                 failureMessage(SubscriptionCheck.signInMessage(stage, failure));
             }
         });
     }
 
-    private void refresh() {
-        if (busy || cookie.isEmpty()) return;
+    private void syncCatalog() {
+        if (cookie.isEmpty()) return;
+        if (!store.currentCatalogSession(cookie)) {
+            clearAccount();
+            message = "";
+            render();
+            return;
+        }
+        var cached = store.catalog(cookie);
+        var before = account;
+        account = cached.account();
+        boolean changed = servers != cached.servers() && !sameServers(servers, cached.servers());
+        if (changed) applyServerList(cookie, cached.servers());
+        else servers = cached.servers();
+        if (changed || before == null && account != null
+                || before != null && (account == null || !subscriptionStatus(before).equals(subscriptionStatus(account)))) render();
+        else updateSubscriptionSummary();
+    }
+
+    private void scheduleSubscriptionRefresh() {
+        main.removeCallbacks(refreshSubscriptionTask);
+        if (!showing || busy || subscriptionRefresh != null || cookie.isEmpty() || !store.autoRefreshSubscription()) return;
+        main.postDelayed(refreshSubscriptionTask, Math.max(0, store.catalog(cookie).nextCheck() - SystemClock.elapsedRealtime()));
+    }
+
+    private void refresh(SubscriptionRefresh mode) {
+        if (busy || subscriptionRefresh != null || cookie.isEmpty()) return;
+        if (mode == SubscriptionRefresh.AUTOMATIC && (!showing || !store.autoRefreshSubscription())) return;
+        if (mode == SubscriptionRefresh.AUTOMATIC && !store.catalog(cookie).due(SystemClock.elapsedRealtime())) {
+            syncCatalog();
+            scheduleSubscriptionRefresh();
+            return;
+        }
         String saved = cookie;
         Xray.Server active = TunnelService.activeServer;
         String retained = active == null ? store.selectedServer() : active.fingerprint();
-        busy = true;
-        message = "";
-        render();
-        SubscriptionCheck.request(api, store, saved, retained, result -> {
+        subscriptionRefresh = mode;
+        updateSubscriptionSummary();
+        SubscriptionCheck.request(api, store, saved, retained, mode != SubscriptionRefresh.AUTOMATIC, result -> {
             TunnelService.subscriptionRefreshed(saved, retained, result);
-            runOnUiThread(() -> applyRefresh(saved, result));
+            runOnUiThread(() -> {
+                if (isDestroyed() || !cookie.equals(saved)) return;
+                subscriptionRefresh = null;
+                if (!busy) syncCatalog();
+                scheduleSubscriptionRefresh();
+                finishVpnPermission();
+            });
         });
     }
 
-    private void applyRefresh(String session, SubscriptionCheck.Result result) {
-        if (isDestroyed() || !cookie.equals(session)) return;
-        busy = false;
-        message = result.notice();
-        if (result.sessionExpired()) {
-            clearAccount(session);
-            render();
-            return;
-        }
-        if (!result.hasConfirmedAccount(SystemClock.elapsedRealtime())) {
-            render();
-            return;
-        }
-        LizercoolApi.Account next = result.account();
+    private void applyServerList(String session, List<Xray.Server> nextServers) {
         Xray.Server active = TunnelService.activeServer;
         Xray.Server prior = servers.isEmpty() ? active : servers.get(selected);
-        account = next;
-        List<Xray.Server> list = result.servers();
-        if (list == null) list = servers.isEmpty() && active != null ? Collections.singletonList(active) : servers;
-        servers = list;
-        loadedSubscription = new SubscriptionSnapshot(session, next, list);
+        String retained = prior == null ? store.selectedServer() : prior.fingerprint();
+        servers = nextServers;
         var available = new HashSet<String>();
-        for (var server : list) available.add(server.fingerprint());
+        for (var server : servers) available.add(server.fingerprint());
         pingResults.keySet().retainAll(available);
         if (pingRun != null && pingRun.targets.stream().anyMatch(server -> !available.contains(server.fingerprint()))) {
             cancelPing();
         }
-        int same = -1;
-        String fingerprint = prior == null ? store.selectedServer() : prior.fingerprint();
-        for (int i = 0; i < list.size(); i++) {
-            if (list.get(i).fingerprint().equals(fingerprint)) { same = i; break; }
-        }
+        int same = Xray.serverIndex(servers, retained);
         selected = Math.max(0, same);
-        if (!servers.isEmpty()) saveSelected(session, servers.get(selected).fingerprint());
-        render();
+        if (!servers.isEmpty() && (same < 0 || !store.selectedServer().equals(retained))) {
+            saveSelected(session, servers.get(selected).fingerprint());
+        }
+    }
+
+    private static boolean sameServers(List<Xray.Server> first, List<Xray.Server> second) {
+        if (first.size() != second.size()) return false;
+        for (int i = 0; i < first.size(); i++) {
+            Xray.Server before = first.get(i);
+            Xray.Server after = second.get(i);
+            if (!before.fingerprint().equals(after.fingerprint()) || !before.name().equals(after.name())
+                    || !before.countryCode().equals(after.countryCode())) return false;
+        }
+        return true;
     }
 
     private void saveSelected(String session, String fingerprint) {
@@ -1685,12 +1988,15 @@ public final class MainActivity extends Activity {
             if (isDestroyed()) return;
             busy = false;
             message = notice;
+            syncCatalog();
             render();
+            scheduleSubscriptionRefresh();
         });
     }
 
     private void signOut() {
         if (busy) return;
+        forgetPings();
         String saved = cookie;
         busy = true;
         render();
@@ -1698,28 +2004,33 @@ public final class MainActivity extends Activity {
             boolean cleared = store.clearSession(saved);
             if (cleared) {
                 TunnelService.invalidateSession(saved, "Выполнен выход из аккаунта");
-                if (loadedSubscription != null && loadedSubscription.session.equals(saved)) loadedSubscription = null;
             }
             runOnUiThread(() -> {
                 if (isDestroyed() || !cookie.equals(saved)) return;
                 busy = false;
                 if (cleared) {
-                    clearAccount(saved);
-                    show("home");
+                    clearAccount();
+                    page = "home";
+                    message = "";
+                    render();
                 } else {
                     message = "Не удалось удалить сохранённую сессию. Повторите выход.";
                     render();
+                    scheduleSubscriptionRefresh();
                 }
             });
             if (cleared) try { api.logout(saved); } catch (Exception ignored) { }
         });
     }
 
-    private void clearAccount(String session) {
+    private void clearAccount() {
         forgetPings();
-        if (loadedSubscription != null && loadedSubscription.session.equals(session)) loadedSubscription = null;
         keyDraft = "";
+        awaitingVpnPermission = false;
+        connectAfterPermission = false;
         cookie = "";
+        subscriptionRefresh = null;
+        main.removeCallbacks(refreshSubscriptionTask);
         account = null;
         servers = Collections.emptyList();
         selected = 0;

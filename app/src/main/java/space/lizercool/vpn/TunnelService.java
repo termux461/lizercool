@@ -5,6 +5,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
@@ -50,11 +51,12 @@ public final class TunnelService extends VpnService {
     enum State { OFF, STARTING, CONNECTED, RECONNECTING, WAITING, PROTECTING, BLOCKED, STOPPING, FAILED }
     interface Observer {
         void changed(State state);
-        default void subscriptionChanged(String session, SubscriptionCheck.Result result) {}
+        default void subscriptionChanged(String session) {}
     }
-    private record Request(Xray.Server server, RoutePolicy policy, AccessLease lease, String session) {}
-    static final String CONNECT = "space.lizercool.CONNECT";
-    static final String STOP = "space.lizercool.STOP";
+    private record Request(Xray.Server server, String fingerprint, RoutePolicy policy, AccessLease lease, String session) {}
+    private static final String CONNECT = "space.lizercool.CONNECT";
+    private static final String CONNECT_SAVED = "space.lizercool.CONNECT_SAVED";
+    private static final String STOP = "space.lizercool.STOP";
     static final String CONFIGURE = "space.lizercool.CONFIGURE";
     private static final String CHECK_EXPIRY = "space.lizercool.CHECK_EXPIRY";
     static volatile State state = State.OFF;
@@ -103,28 +105,47 @@ public final class TunnelService extends VpnService {
     }
     private static final byte[] VPN6_BYTES = {(byte) 0xfd, 0x77, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
 
-    static boolean request(Xray.Server server, RoutePolicy policy, String session) {
-        if (connectQueued || stopQueued) return false;
-        connectQueued = true;
-        requested.set(new Request(server, policy, null, session));
-        return true;
+    static boolean connect(Context context, Xray.Server server, RoutePolicy policy, String session) {
+        return sendConnect(context, CONNECT, new Request(server, server.fingerprint(), policy, null, session));
     }
 
-    static void cancelUnsentConnect() {
-        requested.set(null);
-        connectQueued = false;
+    static boolean connectSaved(Context context) {
+        return sendConnect(context, CONNECT_SAVED, null);
+    }
+
+    private static boolean sendConnect(Context context, String action, Request request) {
+        if (connectQueued || stopQueued) return false;
+        connectQueued = true;
+        requested.set(request);
+        try {
+            context.startForegroundService(new Intent(context, TunnelService.class).setAction(action));
+            return true;
+        } catch (IllegalStateException | SecurityException unavailable) {
+            requested.set(null);
+            connectQueued = false;
+            throw unavailable;
+        }
     }
 
     static boolean connectQueued() { return connectQueued; }
     static boolean stopQueued() { return stopQueued; }
 
-    static boolean queueStop() {
-        if (stopQueued || (runningService == null && !connectQueued)) return false;
-        stopQueued = true;
-        return true;
+    static boolean hasConnectionRequest() {
+        TunnelService service = runningService;
+        return service != null && service.current != null;
     }
 
-    static void cancelUnsentStop() { stopQueued = false; }
+    static boolean disconnect(Context context) {
+        if (stopQueued || (runningService == null && !connectQueued)) return false;
+        stopQueued = true;
+        try {
+            context.startService(new Intent(context, TunnelService.class).setAction(STOP));
+            return true;
+        } catch (IllegalStateException | SecurityException unavailable) {
+            stopQueued = false;
+            throw unavailable;
+        }
+    }
 
     static void invalidateSession(String session, String reason) {
         requested.updateAndGet(next -> next != null && next.session.equals(session) ? null : next);
@@ -188,7 +209,7 @@ public final class TunnelService extends VpnService {
     private ScheduledFuture<?> cellularDelay;
     private ConnectivityManager.NetworkCallback cellular;
     private boolean cellularRequested;
-    private Request current;
+    private volatile Request current;
     private ParcelFileDescriptor tun;
     private ConnectivityManager networkManager;
     private AlarmManager alarmManager;
@@ -279,13 +300,13 @@ public final class TunnelService extends VpnService {
         }
         if (Build.VERSION.SDK_INT < 29 && SERVICE_INTERFACE.equals(action)) legacyAlwaysOn = true;
         boolean restore = action == null || SERVICE_INTERFACE.equals(action);
+        boolean connecting = CONNECT.equals(action) || CONNECT_SAVED.equals(action);
         Request next = null;
-        if (CONNECT.equals(action) || restore || CHECK_EXPIRY.equals(action)) {
+        if (connecting || restore || CHECK_EXPIRY.equals(action)) {
             State last = state;
-            State status = ((restore || CHECK_EXPIRY.equals(action)) && last != State.OFF)
-                || last == State.WAITING || last == State.BLOCKED || last == State.PROTECTING
-                ? last : State.STARTING;
-            startForeground(NOTIFICATION_ID, notification(statusText(status, detail), true));
+            boolean starting = last == State.OFF || last == State.FAILED && current == null;
+            startForeground(NOTIFICATION_ID, notification(starting ? statusText(State.STARTING, "")
+                : statusText(last, detail), true));
             getSystemService(NotificationManager.class).cancel(FAILURE_NOTIFICATION_ID);
             if (CONNECT.equals(action)) next = requested.getAndSet(null);
         }
@@ -295,9 +316,9 @@ public final class TunnelService extends VpnService {
             try {
                 handleCommand(action, restore, connect, alarm, startId);
             } finally {
-                if (CONNECT.equals(action)) connectQueued = false;
+                if (connecting) connectQueued = false;
                 if (STOP.equals(action)) stopQueued = false;
-                if (CONNECT.equals(action) || STOP.equals(action)) MAIN.post(() -> notifyObservers(state));
+                if (connecting || STOP.equals(action)) MAIN.post(() -> notifyObservers(state));
             }
         });
         return START_STICKY;
@@ -311,14 +332,26 @@ public final class TunnelService extends VpnService {
             update(State.STOPPING);
             if (systemAlwaysOn()) blockTraffic("Отключено вручную · для подключения нажмите «Подключить»");
             else disconnectManually();
-        } else if (CONNECT.equals(action)) {
+        } else if (CONNECT.equals(action) || CONNECT_SAVED.equals(action)) {
             if (stopQueued) return;
+            boolean savedServer = CONNECT_SAVED.equals(action);
             boolean replacing = current != null;
-            if (replacing && connect != null && current.server.fingerprint().equals(connect.server.fingerprint())
-                    && current.session.equals(connect.session)) return;
-            if (!replacing) publish(State.STARTING, "Проверяем подписку и выбранный сервер");
+            if (replacing && (savedServer || (connect != null && current.fingerprint.equals(connect.fingerprint)
+                    && current.session.equals(connect.session)))) return;
+            if (!replacing && state != State.BLOCKED && state != State.PROTECTING) {
+                publish(State.STARTING, "Проверяем подписку и выбранный сервер");
+            }
             SessionStore.Session saved = store.session();
-            if (connect == null || saved.unavailable() || !connect.session.equals(saved.cookie())) {
+            if (savedServer) {
+                if (saved.unavailable() || saved.cookie().isEmpty()) {
+                    String reason = saved.unavailable() ? "Хранилище Android недоступно · попробуйте снова"
+                        : "Войдите по ключу в Lizercool";
+                    if (store.protectAfterRestart() || systemAlwaysOn()) blockTraffic(reason);
+                    else end(State.FAILED, true, reason);
+                    return;
+                }
+                connect = new Request(null, store.selectedServer(), store.policy(), null, saved.cookie());
+            } else if (connect == null || saved.unavailable() || !connect.session.equals(saved.cookie())) {
                 if (current == null && state != State.BLOCKED && state != State.PROTECTING) restoreProtection();
                 return;
             }
@@ -358,7 +391,7 @@ public final class TunnelService extends VpnService {
                 return;
             }
             RoutePolicy before = current.policy;
-            current = new Request(current.server, next, current.lease, current.session);
+            current = new Request(current.server, current.fingerprint, next, current.lease, current.session);
             if (!authorized) {
                 waitForNetwork("Проверяем подписку и выбранный сервер");
                 return;
@@ -378,28 +411,30 @@ public final class TunnelService extends VpnService {
     }
 
     private void verifySubscription() {
-        if (disposed || current == null) return;
+        if (disposed || current == null || stopQueued) return;
         if (current.lease != null && !current.lease.validAt(SystemClock.elapsedRealtime())) {
             accessLost(EXPIRED);
             return;
         }
         long generation = connectionGeneration;
         String session = current.session;
-        String fingerprint = current.server.fingerprint();
-        SubscriptionCheck.request(api, store, session, fingerprint, result -> execute(() -> {
-            if (disposed || connectionGeneration != generation || current == null) return;
-            applySubscription(session, fingerprint, result, true);
-            MAIN.post(() -> {
-                for (Observer observer : observers) observer.subscriptionChanged(session, result);
+        String fingerprint = current.fingerprint;
+        SubscriptionCheck.request(api, store, session, fingerprint, false, result -> {
+            execute(() -> {
+                if (disposed || connectionGeneration != generation || current == null || stopQueued) return;
+                applySubscription(session, fingerprint, result, true);
             });
-        }));
+            MAIN.post(() -> {
+                for (Observer observer : observers) observer.subscriptionChanged(session);
+            });
+        });
     }
 
     private void applySubscription(String session, String retained, SubscriptionCheck.Result result, boolean serviceCheck) {
-        if (disposed || current == null || !current.session.equals(session)) return;
-        String fingerprint = current.server.fingerprint();
-        boolean mayBeTruncated = result.servers() != null && result.servers().size() == 128 && !fingerprint.equals(retained);
-        String revoked = result.revokedReason(mayBeTruncated ? null : fingerprint);
+        if (disposed || current == null || stopQueued || !current.session.equals(session)) return;
+        String fingerprint = current.fingerprint;
+        boolean mayBeTruncated = result.servers() != null && result.servers().size() == Xray.MAX_SERVERS && !fingerprint.equals(retained);
+        String revoked = result.revokedReason(mayBeTruncated || fingerprint.isEmpty() ? null : fingerprint);
         if (!revoked.isEmpty()) {
             accessLost(revoked);
             return;
@@ -408,13 +443,24 @@ public final class TunnelService extends VpnService {
             accessLost(EXPIRED);
             return;
         }
-        AccessLease confirmed = serviceCheck ? result.confirmedLease(fingerprint, SystemClock.elapsedRealtime()) : null;
+        long now = SystemClock.elapsedRealtime();
+        Xray.Server server = current.server;
+        if (serviceCheck && server == null) {
+            if (result.servers() != null && result.servers().isEmpty()) {
+                accessLost(result.notice().isEmpty() ? "В подписке нет доступных серверов" : result.notice());
+                return;
+            }
+            server = result.serverForStartup(fingerprint, now);
+        }
+        AccessLease confirmed = serviceCheck && server != null ? result.confirmedLease(server.fingerprint(), now) : null;
         AccessLease accountLimit = result.account() == null ? null : result.account().lease();
         AccessLease next = confirmed;
         if (next == null && current.lease != null && accountLimit != null
                 && accountLimit.deadline() < current.lease.deadline()) next = accountLimit;
         if (next != null) {
-            current = new Request(current.server, current.policy, next, session);
+            if (fingerprint.isEmpty()) store.selectedServer(session, server.fingerprint());
+            current = new Request(server, server.fingerprint(), current.policy, next, session);
+            activeServer = server;
             SocketTarget target = socketTarget;
             if (target != null) socketTarget = new SocketTarget(this, target.network, next);
             checkExpiry();
@@ -585,11 +631,15 @@ public final class TunnelService extends VpnService {
             candidates.add(new NetworkHandoff.Candidate<>(path,
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED), preferred));
         }
+        var previouslyRunning = handoff.running();
         var decision = handoff.decide(candidates, SystemClock.elapsedRealtime());
         switch (decision.action()) {
             case WAIT -> waitForNetwork();
             case START -> startCore(decision.path());
-            case DEFER -> retry = schedule(this::reconcile, decision.delayMs());
+            case DEFER -> {
+                if (previouslyRunning != null && handoff.running() == null) waitForNetwork();
+                if (current != null) retry = schedule(this::reconcile, decision.delayMs());
+            }
             default -> { }
         }
         var running = handoff.running();
