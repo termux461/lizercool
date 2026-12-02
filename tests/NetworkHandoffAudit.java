@@ -1,6 +1,7 @@
 package space.lizercool.vpn;
 
 import java.util.List;
+import java.util.Set;
 import static space.lizercool.vpn.NetworkHandoff.Action.*;
 
 public final class NetworkHandoffAudit {
@@ -10,7 +11,9 @@ public final class NetworkHandoffAudit {
 
     public static void main(String[] args) {
         handoffAndReturn();
+        reconfigureSameNetwork();
         waitAndRecover();
+        validationSpeedsUpRecovery();
         backoffAndCancel();
         fallbackAndRetryPrimary();
         lostPathWhileAlternateCoolsDown();
@@ -53,6 +56,23 @@ public final class NetworkHandoffAudit {
         expect(handoff.decide(List.of(link(WIFI, true)), 12_000), START, WIFI, 0);
     }
 
+    private static void reconfigureSameNetwork() {
+        var handoff = new NetworkHandoff<String>();
+        var initial = new NetworkHandoff.Path<>(WIFI.network(), WIFI.dnsServers(), WIFI.interfaceName(),
+            Set.of("192.168.1.2/24"), Set.of("0.0.0.0/0 via 192.168.1.1"));
+        var changedAddress = new NetworkHandoff.Path<>(initial.network(), initial.dnsServers(), initial.interfaceName(),
+            Set.of("192.168.1.3/24"), initial.defaultRoutes());
+        var changedGateway = new NetworkHandoff.Path<>(initial.network(), initial.dnsServers(), initial.interfaceName(),
+            changedAddress.addresses(), Set.of("0.0.0.0/0 via 192.168.1.254"));
+        handoff.begin();
+        handoff.connected(initial);
+        expect(handoff.decide(List.of(link(changedAddress, true)), 1_000), START, changedAddress, 0);
+        handoff.connected(changedAddress);
+        expect(handoff.decide(List.of(link(changedGateway, true)), 2_000), START, changedGateway, 0);
+        handoff.connected(changedGateway);
+        expect(handoff.decide(List.of(link(changedGateway, true)), 3_000), KEEP, changedGateway, 0);
+    }
+
     private static void backoffAndCancel() {
         var handoff = new NetworkHandoff<String>();
         var cell = List.of(link(CELL, true));
@@ -79,6 +99,17 @@ public final class NetworkHandoffAudit {
         expect(handoff.decide(cell, now), START, CELL, 0);
     }
 
+    private static void validationSpeedsUpRecovery() {
+        var handoff = new NetworkHandoff<String>();
+        handoff.begin();
+        expect(handoff.decide(List.of(link(WIFI, false)), 0), START, WIFI, 0);
+        handoff.failed(WIFI, 10);
+        handoff.networkValidated(CELL.network());
+        expect(handoff.decide(List.of(link(WIFI, false)), 20), DEFER, WIFI, 990);
+        handoff.networkValidated(WIFI.network());
+        expect(handoff.decide(List.of(link(WIFI, true)), 30), START, WIFI, 0);
+    }
+
     private static void fallbackAndRetryPrimary() {
         var handoff = new NetworkHandoff<String>();
         var both = List.of(link(WIFI, true), link(CELL, true));
@@ -87,19 +118,22 @@ public final class NetworkHandoffAudit {
         handoff.failed(WIFI, 10);
         expect(handoff.decide(both, 10), START, CELL, 0);
         handoff.connected(CELL);
-        expect(handoff.decide(both, 20), DEFER, WIFI, 990);
-        expect(handoff.decide(both, 1010), DEFER, WIFI, 2000);
-        expect(handoff.decide(both, 3010), START, WIFI, 0);
-        long delay = handoff.failed(WIFI, 3100);
+        expect(handoff.decide(both, 20), DEFER, WIFI, 29_990);
+        expect(handoff.decide(both, 30_010), DEFER, WIFI, 2_000);
+        expect(handoff.decide(both, 32_010), START, WIFI, 0);
+        long delay = handoff.failed(WIFI, 32_100);
         if (delay != 2000) throw new AssertionError("Mobile success must preserve Wi-Fi backoff");
-        expect(handoff.decide(both, 3100), START, CELL, 0);
-        handoff.failed(CELL, 3150);
-        expect(handoff.decide(both, 3150), DEFER, WIFI, 1000);
-        expect(handoff.decide(both, 4150), START, CELL, 0);
+        expect(handoff.decide(both, 32_100), START, CELL, 0);
+        handoff.connected(CELL);
+        expect(handoff.decide(both, 32_150), DEFER, WIFI, 59_950);
+        var wifiOnly = List.of(link(WIFI, true));
+        expect(handoff.decide(wifiOnly, 32_150), DEFER, WIFI, 1_950);
+        if (handoff.running() != null) throw new AssertionError("Stop using the lost mobile path");
+        expect(handoff.decide(wifiOnly, 34_100), START, WIFI, 0);
     }
 
     private static NetworkHandoff.Path<String> path(String network, String dns) {
-        return new NetworkHandoff.Path<>(network, List.of(dns), network + "0");
+        return new NetworkHandoff.Path<>(network, List.of(dns), network + "0", Set.of(), Set.of());
     }
 
     private static void lostPathWhileAlternateCoolsDown() {
@@ -116,7 +150,7 @@ public final class NetworkHandoffAudit {
 
     private static void bootstrapResolverFallback() {
         var handoff = new NetworkHandoff<String>();
-        var path = new NetworkHandoff.Path<>("wifi", List.of("192.0.2.1:53", "192.0.2.2:53"), "wifi0");
+        var path = new NetworkHandoff.Path<>("wifi", List.of("192.0.2.1:53", "192.0.2.2:53"), "wifi0", Set.of(), Set.of());
         handoff.begin();
         if (handoff.dnsOffset(path) != 0) throw new AssertionError("Start with the network's primary resolver");
         handoff.failed(path, 0);

@@ -143,6 +143,10 @@ public final class SubscriptionAudit {
         check(preflight.getJSONArray("outbounds").length() == 2
             && preflight.getJSONArray("outbounds").getJSONObject(0).getString("protocol").equals("blackhole")
             && preflight.getJSONObject("routing").getJSONArray("rules").length() == 1, "Preflight cannot use any direct route");
+        var preflightRoute = preflight.getJSONObject("routing").getJSONArray("rules").getJSONObject(0);
+        check(preflightRoute.getString("outboundTag").equals("vpn")
+            && preflightRoute.getJSONArray("domain").getString(1).equals("full:www.google.com"),
+            "Preflight routes the backup probe through the VPN");
         if (args.length == 1) Files.writeString(Path.of(args[0], "preflight.json"), preflight.toString());
         for (int i = 0; i < results.size(); i++) {
             var resolved = Xray.resolveServer(results.get(i).outbound(), dualStack);
@@ -159,6 +163,7 @@ public final class SubscriptionAudit {
             var localRules = config.getJSONObject("routing").getJSONArray("rules");
             check(localRules.getJSONObject(2).getString("outboundTag").equals("vpn") &&
                 localRules.getJSONObject(2).getJSONArray("domain").getString(0).equals("full:cp.cloudflare.com") &&
+                localRules.getJSONObject(2).getJSONArray("domain").getString(1).equals("full:www.google.com") &&
                 localRules.getJSONObject(3).getString("outboundTag").equals("blocked"),
                 "Health proxy tests only the VPN outbound and has no direct fallback");
             check(localRules.getJSONObject(4)

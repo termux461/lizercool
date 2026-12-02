@@ -26,8 +26,6 @@ final class Xray {
     static final String TUN_DNS6 = "fd77::2";
     private static final String RESOLVER = "1.1.1.1";
     static final String VPN_DNS = "https://" + RESOLVER + "/dns-query";
-    static final String PROBE_HOST = PingEndpoint.CLOUDFLARE.host;
-    static final String PROBE_URL = PingEndpoint.CLOUDFLARE.url();
 
     record Server(String name, String transport, JSONObject outbound, String fingerprint, String countryCode) {
         String country() {
@@ -397,7 +395,7 @@ final class Xray {
             .put("inboundTag", new JSONArray().put("tun")).put("outboundTag", "dns-out"))
             .put(new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("dns-query"))
             .put("outboundTag", "vpn"))
-            .put(probeRoute(probeUser(0), PROBE_HOST, 443, "vpn"))
+            .put(healthProbeRoute())
             .put(new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("probe"))
                 .put("outboundTag", "blocked"));
         JSONArray user = policy.xrayRules();
@@ -427,7 +425,7 @@ final class Xray {
         var outbounds = new JSONArray().put(new JSONObject().put("tag", "blocked").put("protocol", "blackhole"))
             .put(server.outbound());
         return new JSONObject().put("inbounds", inbounds).put("outbounds", outbounds)
-            .put("routing", new JSONObject().put("rules", new JSONArray().put(probeRoute(probeUser(0), PROBE_HOST, 443, "vpn"))))
+            .put("routing", new JSONObject().put("rules", new JSONArray().put(healthProbeRoute())))
             .put("dns", new JSONObject().put("hosts", server.hosts()))
             .put("log", new JSONObject().put("loglevel", "none").put("access", "none").put("error", "none"));
     }
@@ -471,6 +469,12 @@ final class Xray {
         return new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("probe"))
             .put("user", new JSONArray().put(user)).put("domain", new JSONArray().put("full:" + target))
             .put("port", port).put("outboundTag", outbound);
+    }
+
+    private static JSONObject healthProbeRoute() throws JSONException {
+        var rule = probeRoute(probeUser(0), PingEndpoint.CLOUDFLARE.host, 443, "vpn");
+        rule.getJSONArray("domain").put("full:" + PingEndpoint.GOOGLE.host);
+        return rule;
     }
 
     static void stop() throws JSONException, IOException { invoke("stopXray", new JSONObject()); }
