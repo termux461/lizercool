@@ -32,6 +32,29 @@ final class RoutePolicy {
         Kind(String label, String example) { this.label = label; this.example = example; }
     }
 
+    enum Dns {
+        CLOUDFLARE("Cloudflare", "1.1.1.1", "1.1.1.1"),
+        GOOGLE("Google", "8.8.8.8", "dns.google");
+
+        final String label;
+        final String address;
+        final String dohHost;
+
+        Dns(String label, String address, String dohHost) {
+            this.label = label;
+            this.address = address;
+            this.dohHost = dohHost;
+        }
+
+        String dohUrl() { return "https://" + dohHost + "/dns-query"; }
+
+        static Dns fromId(String id) {
+            for (Dns dns : values()) if (dns.name().equals(id)) return dns;
+            return CLOUDFLARE;
+        }
+    }
+
+    private static final List<String> YANDEX_DOMAINS = List.of("yandex.ru", "ya.ru", "yandex.net", "yastatic.net", "dzen.ru");
     private static final List<String> LOCAL_NETWORKS = Arrays.asList("10.0.0.0/8", "172.16.0.0/12",
         "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10");
 
@@ -61,11 +84,13 @@ final class RoutePolicy {
     final List<Rule> rules;
     final Action fallback;
     final boolean killSwitch;
+    final Dns dns;
 
-    RoutePolicy(List<Rule> rules, Action fallback, boolean killSwitch) {
+    RoutePolicy(List<Rule> rules, Action fallback, boolean killSwitch, Dns dns) {
         this.rules = Collections.unmodifiableList(new ArrayList<>(rules));
         this.fallback = fallback;
         this.killSwitch = killSwitch;
+        this.dns = dns;
         var unique = new HashSet<String>();
         for (Rule rule : rules) {
             if (!unique.add(rule.kind + ":" + rule.value)) throw new IllegalArgumentException("Такое правило уже есть.");
@@ -75,7 +100,15 @@ final class RoutePolicy {
     static RoutePolicy defaults() {
         return new RoutePolicy(Arrays.asList(new Rule(Kind.ZONE, ".ru", Action.DIRECT, true),
             new Rule(Kind.ZONE, ".su", Action.DIRECT, true), new Rule(Kind.ZONE, ".рф", Action.DIRECT, true),
-            new Rule(Kind.LAN, "", Action.DIRECT, true)), Action.VPN, true);
+            new Rule(Kind.LAN, "", Action.DIRECT, true)), Action.VPN, true, Dns.CLOUDFLARE);
+    }
+
+    RoutePolicy withYandexRoute(Action action) {
+        var updated = new ArrayList<>(rules);
+        updated.removeIf(rule -> (rule.kind == Kind.DOMAIN || rule.kind == Kind.ZONE)
+            && YANDEX_DOMAINS.contains(rule.value));
+        for (String domain : YANDEX_DOMAINS) updated.add(new Rule(Kind.ZONE, domain, action, true));
+        return new RoutePolicy(updated, fallback, killSwitch, dns);
     }
 
     private static String domain(Kind kind, String input) {
@@ -147,7 +180,8 @@ final class RoutePolicy {
         JSONArray data = new JSONArray();
         for (Rule rule : rules) data.put(new JSONObject().put("kind", rule.kind.name()).put("value", rule.value)
             .put("action", rule.action.name()).put("enabled", rule.enabled));
-        return new JSONObject().put("rules", data).put("fallback", fallback.name()).put("killSwitch", killSwitch);
+        return new JSONObject().put("rules", data).put("fallback", fallback.name())
+            .put("killSwitch", killSwitch).put("dns", dns.name());
     }
 
     static RoutePolicy fromJson(JSONObject json) throws JSONException {
@@ -163,6 +197,7 @@ final class RoutePolicy {
         if (json.optBoolean("lanDirect", false) && rules.stream().noneMatch(rule -> rule.kind == Kind.LAN)) {
             rules.add(new Rule(Kind.LAN, "", Action.DIRECT, true));
         }
-        return new RoutePolicy(rules, Action.valueOf(json.getString("fallback")), json.optBoolean("killSwitch", true));
+        return new RoutePolicy(rules, Action.valueOf(json.getString("fallback")),
+            json.optBoolean("killSwitch", true), Dns.fromId(json.optString("dns")));
     }
 }

@@ -61,6 +61,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -1531,8 +1532,16 @@ public final class MainActivity extends Activity {
         title("Маршрутизация", "Укажите, какой трафик пойдёт напрямую, а какой через VPN.");
         var fallback = card("Остальной трафик", policy.fallback.label, pale);
         clickable(fallback, () -> chooseRoute("Остальной трафик", policy.fallback,
-            action -> savePolicy(new RoutePolicy(policy.rules, action, policy.killSwitch))));
+            action -> savePolicy(new RoutePolicy(policy.rules, action, policy.killSwitch, policy.dns))));
         add(body, fallback, 14);
+
+        var dns = card("DNS через VPN", policy.dns.label, card);
+        clickable(dns, this::chooseDns);
+        add(body, dns, 8);
+
+        var yandex = card("Яндекс и Дзен", "Выбрать общий маршрут для связанных доменов", card);
+        clickable(yandex, () -> chooseRoute("Яндекс и Дзен", null, action -> savePolicy(policy.withYandexRoute(action))));
+        add(body, yandex, 8);
 
         add(body, text("Правила", 21, ink, true), 18);
         add(body, button("Добавить правило", primary, Color.WHITE, () -> editRule(-1)), 8);
@@ -1581,7 +1590,8 @@ public final class MainActivity extends Activity {
         add(detail, text("При обрыве блокирует IPv4, IPv6 и DNS, пока Android держит туннель Lizercool.", 13, muted, false), 3);
         killRow.addView(detail, new LinearLayout.LayoutParams(0, -2, 1));
         Switch kill = toggle("Kill Switch", policy.killSwitch);
-        kill.setOnCheckedChangeListener((v, checked) -> savePolicy(new RoutePolicy(policy.rules, policy.fallback, checked)));
+        kill.setOnCheckedChangeListener((v, checked) ->
+            savePolicy(new RoutePolicy(policy.rules, policy.fallback, checked, policy.dns)));
         killRow.addView(kill);
         add(body, killRow, 8);
         var android = card("Системная блокировка VPN", TunnelService.systemProtection(), card);
@@ -1601,7 +1611,8 @@ public final class MainActivity extends Activity {
     }
 
     private void chooseRoute(String name, RoutePolicy.Action selected, java.util.function.Consumer<RoutePolicy.Action> apply) {
-        dialogBuilder().setTitle(name).setSingleChoiceItems(new String[]{"Напрямую", "Через VPN"}, selected.ordinal(),
+        dialogBuilder().setTitle(name).setSingleChoiceItems(new String[]{"Напрямую", "Через VPN"},
+            selected == null ? -1 : selected.ordinal(),
             (dialog, index) -> {
                 dialog.dismiss();
                 RoutePolicy.Action route = RoutePolicy.Action.values()[index];
@@ -1609,11 +1620,22 @@ public final class MainActivity extends Activity {
             }).setNegativeButton("Закрыть", null).show();
     }
 
+    private void chooseDns() {
+        var profiles = RoutePolicy.Dns.values();
+        var labels = Arrays.stream(profiles).map(dns -> dns.label).toArray(String[]::new);
+        dialogBuilder().setTitle("DNS через VPN").setSingleChoiceItems(labels, policy.dns.ordinal(), (dialog, index) -> {
+            dialog.dismiss();
+            if (profiles[index] != policy.dns) {
+                savePolicy(new RoutePolicy(policy.rules, policy.fallback, policy.killSwitch, profiles[index]));
+            }
+        }).setNegativeButton("Закрыть", null).show();
+    }
+
     private void updateRule(int index, RoutePolicy.Rule rule) {
         var rules = new ArrayList<>(policy.rules);
         if (index < 0) rules.add(rule);
         else rules.set(index, rule);
-        savePolicy(new RoutePolicy(rules, policy.fallback, policy.killSwitch));
+        savePolicy(new RoutePolicy(rules, policy.fallback, policy.killSwitch, policy.dns));
     }
 
     private AlertDialog.Builder dialogBuilder() {
@@ -1682,7 +1704,7 @@ public final class MainActivity extends Activity {
         if (old != null) builder.setNeutralButton("Удалить", (d, w) -> {
             var next = new ArrayList<>(policy.rules);
             next.remove(position);
-            savePolicy(new RoutePolicy(next, policy.fallback, policy.killSwitch));
+            savePolicy(new RoutePolicy(next, policy.fallback, policy.killSwitch, policy.dns));
         });
         var dialog = builder.create();
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {

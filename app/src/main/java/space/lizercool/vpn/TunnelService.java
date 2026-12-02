@@ -407,7 +407,7 @@ public final class TunnelService extends VpnService {
                 reconcile();
                 return;
             }
-            if (!next.rules.equals(before.rules) || next.fallback != before.fallback) {
+            if (!next.rules.equals(before.rules) || next.fallback != before.fallback || next.dns != before.dns) {
                 handoff.begin();
                 reconcile();
             } else if (next.killSwitch != before.killSwitch && !coreRunning) {
