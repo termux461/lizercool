@@ -140,20 +140,20 @@ final class SubscriptionCheck {
         try {
             var account = api.me(session);
             if (!account.active()) return new Result(account, account.revoked() ? Collections.emptyList() : null,
-                false, account.revoked() ? "" : account.description());
+                false, account.revoked() ? "" : "Сайт не подтвердил статус подписки.");
             try {
                 var servers = Xray.parseServers(api.subscription(account), retainFingerprint);
                 return new Result(account, servers, false, "");
             } catch (Exception | LinkageError failure) {
                 boolean revoked = failure instanceof LizercoolApi.SubscriptionDenied ||
                     (failure instanceof Xray.SubscriptionFormat format && format.emptyList);
-                return new Result(account, revoked ? Collections.emptyList() : null, false, subscriptionMessage(failure));
+                return new Result(account, revoked ? Collections.emptyList() : null, false,
+                    signInMessage(SignInStage.SERVERS, failure));
             }
         } catch (LizercoolApi.SessionExpired expired) {
             return new Result(null, null, true, expired.getMessage());
         } catch (Exception | LinkageError failure) {
-            String message = failure instanceof LizercoolApi.Failure expected ? expected.getMessage() : "Не удалось проверить подписку.";
-            return new Result(null, null, false, message);
+            return new Result(null, null, false, signInMessage(SignInStage.ACCOUNT, failure));
         }
     }
 
