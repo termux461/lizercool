@@ -34,6 +34,26 @@ final class RoutePolicy {
         boolean takesValue() { return !example.isEmpty(); }
     }
 
+    enum Service {
+        YANDEX("Яндекс и Дзен", "yandex.ru", "ya.ru", "yandex.net", "yastatic.net", "yastat.net", "dzen.ru", "dzeninfra.ru"),
+        WILDBERRIES("Wildberries", "wildberries.ru", "wb.ru", "wb-basket.ru", "wbbasket.ru", "wbstatic.ru", "wbstatic.net", "wbcontent.net"),
+        OZON("Ozon", "ozon.ru", "ozon.com", "ozon.app", "o3.ru", "o3t.ru", "ozonusercontent.com"),
+        RUSTORE("RuStore", "rustore.ru", "rustore.team", "rustore.tv"),
+        MAX("MAX", "max.ru", "oneme.ru"),
+        VK("VK", "vk.com", "vk.ru", "userapi.com", "cdn-vk.net", "vkuseraudio.net", "vkuservideo.net"),
+        AVITO("Авито", "avito.ru", "avito.st"),
+        GIS("2ГИС", "2gis.ru", "2gis.com"),
+        GOSUSLUGI("Госуслуги", "gosuslugi.ru");
+
+        final String label;
+        final List<String> domains;
+
+        Service(String label, String... domains) {
+            this.label = label;
+            this.domains = List.of(domains);
+        }
+    }
+
     enum Dns {
         CLOUDFLARE("Cloudflare", "1.1.1.1", "1.1.1.1"),
         GOOGLE("Google", "8.8.8.8", "dns.google");
@@ -58,13 +78,13 @@ final class RoutePolicy {
 
     private static final int FORMAT = 2;
     private static final List<String> LEGACY_RU_ZONES = List.of("ru", "su", "xn--p1ai");
-    private static final List<String> YANDEX_DOMAINS = List.of("yandex.ru", "ya.ru", "yandex.net",
-        "yastatic.net", "yastat.net", "dzen.ru", "dzeninfra.ru");
-    // V2Fly domain-list-community, tld-ru and selected Yandex resource domains (see THIRD_PARTY.md).
+    // V2Fly domain-list-community, tld-ru and selected service domains outside those zones.
     private static final List<String> RU_DOMAINS = List.of("domain:moscow", "domain:ru", "domain:su", "domain:tatar",
         "domain:xn--80adxhks", "domain:xn--80asehdb", "domain:xn--80aswg", "domain:xn--c1avg",
         "domain:xn--d1acj3b", "domain:xn--p1acf", "domain:xn--p1ai",
-        "domain:yandex.net", "domain:yastatic.net", "domain:yastat.net");
+        "domain:yandex.net", "domain:yastatic.net", "domain:yastat.net",
+        "domain:wbstatic.net", "domain:wbcontent.net", "domain:ozonusercontent.com", "domain:rustore.team",
+        "domain:userapi.com", "domain:cdn-vk.net", "domain:vkuseraudio.net", "domain:vkuservideo.net", "domain:avito.st");
     private static final List<String> LOCAL_NETWORKS = Arrays.asList("10.0.0.0/8", "172.16.0.0/12",
         "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10");
 
@@ -112,11 +132,11 @@ final class RoutePolicy {
             new Rule(Kind.LAN, "", Action.DIRECT, true)), Action.VPN, true, Dns.CLOUDFLARE);
     }
 
-    RoutePolicy withYandexRoute(Action action) {
+    RoutePolicy withServiceRoute(Service service, Action action) {
         var updated = new ArrayList<>(rules);
         updated.removeIf(rule -> (rule.kind == Kind.DOMAIN || rule.kind == Kind.ZONE)
-            && YANDEX_DOMAINS.contains(rule.value));
-        for (String domain : YANDEX_DOMAINS) updated.add(new Rule(Kind.ZONE, domain, action, true));
+            && service.domains.contains(rule.value));
+        for (String domain : service.domains) updated.add(new Rule(Kind.ZONE, domain, action, true));
         return new RoutePolicy(updated, fallback, killSwitch, dns);
     }
 

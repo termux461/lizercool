@@ -1539,9 +1539,9 @@ public final class MainActivity extends Activity {
         clickable(dns, this::chooseDns);
         add(body, dns, 8);
 
-        var yandex = card("Яндекс и Дзен", "Выбрать общий маршрут для связанных доменов", card);
-        clickable(yandex, () -> chooseRoute("Яндекс и Дзен", null, action -> savePolicy(policy.withYandexRoute(action))));
-        add(body, yandex, 8);
+        var services = card("Российские сервисы", "Маршрут для Яндекса, Ozon, MAX и других", card);
+        clickable(services, this::chooseServiceRoute);
+        add(body, services, 8);
 
         add(body, text("Правила", 21, ink, true), 18);
         add(body, button("Добавить правило", primary, Color.WHITE, () -> editRule(-1)), 8);
@@ -1622,6 +1622,15 @@ public final class MainActivity extends Activity {
                 RoutePolicy.Action route = RoutePolicy.Action.values()[index];
                 if (route != selected) apply.accept(route);
             }).setNegativeButton("Закрыть", null).show();
+    }
+
+    private void chooseServiceRoute() {
+        var services = RoutePolicy.Service.values();
+        var labels = Arrays.stream(services).map(service -> service.label).toArray(String[]::new);
+        dialogBuilder().setTitle("Российские сервисы").setItems(labels, (dialog, index) -> {
+            var service = services[index];
+            chooseRoute(service.label, null, action -> savePolicy(policy.withServiceRoute(service, action)));
+        }).setNegativeButton("Закрыть", null).show();
     }
 
     private void chooseDns() {

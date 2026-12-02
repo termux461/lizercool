@@ -186,7 +186,7 @@ public final class SubscriptionAudit {
             if (args.length == 1) {
                 Files.writeString(Path.of(args[0], "config-" + i + ".json"), config.toString());
                 if (i == 0) {
-                    var yandex = Xray.config(resolved, RoutePolicy.defaults().withYandexRoute(RoutePolicy.Action.VPN),
+                    var yandex = Xray.config(resolved, RoutePolicy.defaults().withServiceRoute(RoutePolicy.Service.YANDEX, RoutePolicy.Action.VPN),
                         17, 18081, "tunnel-test-credential");
                     Files.writeString(Path.of(args[0], "config-yandex.json"), yandex.toString());
                 }
@@ -321,6 +321,16 @@ public final class SubscriptionAudit {
         } catch (IllegalArgumentException expected) { }
         checkYandexRoute();
         checkRussianDomains(defaults);
+        var stores = defaults.withServiceRoute(RoutePolicy.Service.WILDBERRIES, vpn)
+            .withServiceRoute(RoutePolicy.Service.OZON, direct)
+            .withServiceRoute(RoutePolicy.Service.MAX, vpn);
+        var reloadedStores = RoutePolicy.fromJson(stores.toJson());
+        for (var service : List.of(RoutePolicy.Service.WILDBERRIES, RoutePolicy.Service.OZON, RoutePolicy.Service.MAX)) {
+            var action = service == RoutePolicy.Service.OZON ? direct : vpn;
+            check(service.domains.stream().allMatch(host ->
+                reloadedStores.rules.contains(new RoutePolicy.Rule(zone, host, action, true))),
+                "Service presets persist independently");
+        }
         return policy;
     }
 
@@ -328,11 +338,12 @@ public final class SubscriptionAudit {
         var direct = RoutePolicy.Action.DIRECT;
         var vpn = RoutePolicy.Action.VPN;
         var zone = RoutePolicy.Kind.ZONE;
-        var rules = defaults.withYandexRoute(vpn).xrayRules();
+        var rules = defaults.withServiceRoute(RoutePolicy.Service.YANDEX, vpn).xrayRules();
         var imported = rules.getJSONObject(rules.length() - 2);
         var domains = imported.getJSONArray("domain").toList();
-        check(imported.getString("outboundTag").equals("direct") && domains.size() == 14
-            && domains.containsAll(List.of("domain:ru", "domain:su", "domain:xn--p1ai", "domain:yastatic.net"))
+        check(imported.getString("outboundTag").equals("direct") && domains.size() == 23
+            && domains.containsAll(List.of("domain:ru", "domain:su", "domain:xn--p1ai", "domain:yastatic.net",
+                "domain:wbstatic.net", "domain:ozonusercontent.com", "domain:rustore.team"))
             && !domains.contains("domain:net"), "Use the compact upstream list without routing the entire .net zone");
         for (int i = 0; i < 7; i++) {
             check(rules.getJSONObject(i).getString("outboundTag").equals("vpn"),
@@ -361,7 +372,7 @@ public final class SubscriptionAudit {
         var unrelated = new RoutePolicy.Rule(exact, "example.org", direct, true);
         var original = new RoutePolicy(List.of(unrelated, new RoutePolicy.Rule(exact, "yandex.ru", direct, true),
             new RoutePolicy.Rule(zone, "yandex.net", direct, false)), direct, false, RoutePolicy.Dns.GOOGLE);
-        var applied = original.withYandexRoute(vpn).withYandexRoute(vpn);
+        var applied = original.withServiceRoute(RoutePolicy.Service.YANDEX, vpn).withServiceRoute(RoutePolicy.Service.YANDEX, vpn);
         check(applied.rules.size() == 8 && applied.rules.contains(unrelated) && applied.fallback == direct
             && !applied.killSwitch && applied.dns == RoutePolicy.Dns.GOOGLE,
             "Applying the group twice preserves unrelated settings and adds no duplicates");

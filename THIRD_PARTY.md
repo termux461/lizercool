@@ -11,8 +11,9 @@ The upstream binary is packaged unmodified. License texts are included under ass
 
 # Russian domain routing
 
-Lizercool uses all 11 suffixes from V2Fly's `tld-ru` list and the selected
-Yandex and Dzen domains in `RoutePolicy.java`. The source snapshot
+Lizercool uses all 11 suffixes from V2Fly's `tld-ru` list and selected domains
+from `yandex`, `dzen`, `wildberries`, `ozon`, `mailru-group`, `vk`,
+`avito`, `2gis` and `category-gov-ru` in `RoutePolicy.java`. The source snapshot
 `f3813aaebe12433cbbe0489cdc0fdec72e677aa7` is available under the MIT License.
 
 - https://github.com/v2fly/domain-list-community/tree/f3813aaebe12433cbbe0489cdc0fdec72e677aa7/data
