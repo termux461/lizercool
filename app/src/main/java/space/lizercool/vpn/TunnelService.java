@@ -89,6 +89,7 @@ public final class TunnelService extends VpnService {
     private static final int FAILURE_NOTIFICATION_ID = 28;
     private static final String EXPIRED = "Срок подтверждения подписки истёк · подключитесь после проверки";
     private static final String REVALIDATE = "Откройте Lizercool, чтобы проверить подписку и подключиться";
+    private static final String BLOCKED_SUFFIX = " · интернет заблокирован";
     private static final String PROTECTION_NOT_SAVED = "Не удалось сохранить состояние Kill Switch";
     private static final Network[] NO_UPSTREAM = new Network[0];
     private static final long HEALTH_INTERVAL_MS = 60_000;
@@ -305,8 +306,7 @@ public final class TunnelService extends VpnService {
         if (connecting || restore || CHECK_EXPIRY.equals(action)) {
             State last = state;
             boolean starting = last == State.OFF || last == State.FAILED && current == null;
-            startForeground(NOTIFICATION_ID, notification(starting ? statusText(State.STARTING, "")
-                : statusText(last, detail), true));
+            startForeground(NOTIFICATION_ID, notification(starting ? State.STARTING : last, starting ? "" : detail, true));
             getSystemService(NotificationManager.class).cancel(FAILURE_NOTIFICATION_ID);
             if (CONNECT.equals(action)) next = requested.getAndSet(null);
         }
@@ -472,7 +472,8 @@ public final class TunnelService extends VpnService {
             confirmed != null ? SUBSCRIPTION_INTERVAL_MS : SUBSCRIPTION_RETRY_MS);
         if (!authorized) {
             if (confirmed == null) {
-                waitForNetwork("Не удалось подтвердить подписку · повторим проверку");
+                String reason = result.notice().isEmpty() ? "Не удалось подтвердить подписку" : result.notice();
+                waitForNetwork(reason + " · Повторим проверку автоматически");
                 return;
             }
             authorized = true;
@@ -532,7 +533,7 @@ public final class TunnelService extends VpnService {
             if (state != next || !detail.equals(reason)) return;
             notifyObservers(next);
             if (disposed || next == State.OFF) return;
-            getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification(statusText(next, reason), true));
+            getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification(next, reason, true));
         });
     }
 
@@ -542,19 +543,6 @@ public final class TunnelService extends VpnService {
 
     private void publishConnecting(String reason) {
         publish(reconnecting ? State.RECONNECTING : State.STARTING, reason);
-    }
-
-    private static String statusText(State state, String reason) {
-        if (!reason.isEmpty()) return reason;
-        return switch (state) {
-            case BLOCKED -> "Интернет заблокирован · ждём восстановления VPN";
-            case PROTECTING -> "Android применяет маршруты блокировки";
-            case WAITING, RECONNECTING -> "Ожидание сети · VPN переподключится автоматически";
-            case STOPPING -> "Отключение VPN";
-            case CONNECTED -> "VPN подключён · сервер ответил";
-            case FAILED -> "Ошибка подключения";
-            default -> "Устанавливаем соединение";
-        };
     }
 
     private void checkExpiry() {
@@ -584,17 +572,50 @@ public final class TunnelService extends VpnService {
         }
     }
 
-    private Notification notification(String text, boolean ongoing) {
+    private Notification notification(State state, String reason, boolean ongoing) {
         int flags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), flags);
-        PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, TunnelService.class).setAction(STOP), flags);
-        var notification = new Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_vpn)
-            .setContentTitle("Lizercool").setContentText(text).setStyle(new Notification.BigTextStyle().bigText(text))
+        int title = switch (state) {
+            case OFF -> R.string.vpn_notification_off;
+            case STARTING -> R.string.vpn_notification_starting;
+            case CONNECTED -> R.string.vpn_notification_connected;
+            case RECONNECTING -> R.string.vpn_notification_reconnecting;
+            case WAITING -> R.string.vpn_notification_waiting;
+            case PROTECTING -> R.string.vpn_tile_protecting;
+            case BLOCKED -> R.string.vpn_notification_blocked;
+            case STOPPING -> R.string.vpn_notification_stopping;
+            case FAILED -> R.string.vpn_tile_failed;
+        };
+        String text = reason;
+        if (state == State.BLOCKED && text.endsWith(BLOCKED_SUFFIX)) {
+            text = text.substring(0, text.length() - BLOCKED_SUFFIX.length());
+        }
+        if (text.isEmpty()) {
+            text = switch (state) {
+                case STARTING -> getString(R.string.vpn_notification_starting_hint);
+                case WAITING -> getString(R.string.vpn_notification_waiting_hint);
+                case PROTECTING -> getString(R.string.vpn_notification_protecting_hint);
+                case BLOCKED -> getString(R.string.vpn_notification_blocked_hint);
+                case FAILED -> getString(R.string.vpn_notification_failed_hint);
+                default -> "";
+            };
+        }
+        int lineBreak = text.indexOf(" · ");
+        var notification = new Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_vpn_tile)
+            .setColor(0xff5738d2).setCategory(Notification.CATEGORY_SERVICE)
+            .setContentTitle(getString(title)).setShowWhen(false).setOnlyAlertOnce(true)
             .setContentIntent(open).setOngoing(ongoing).setAutoCancel(!ongoing);
+        if (!text.isEmpty()) {
+            notification.setContentText(lineBreak < 0 ? text : text.substring(0, lineBreak))
+                .setStyle(new Notification.BigTextStyle().bigText(text.replace(" · ", "\n")));
+        }
         if (ongoing) {
-            PendingIntent action = systemAlwaysOn()
-                ? PendingIntent.getActivity(this, 3, new Intent(android.provider.Settings.ACTION_VPN_SETTINGS), flags) : stop;
-            notification.addAction(new Notification.Action.Builder(null, systemAlwaysOn() ? "Настройки VPN" : "Отключить", action).build());
+            boolean alwaysOn = systemAlwaysOn();
+            PendingIntent action = alwaysOn
+                ? PendingIntent.getActivity(this, 3, new Intent(android.provider.Settings.ACTION_VPN_SETTINGS), flags)
+                : PendingIntent.getService(this, 1, new Intent(this, TunnelService.class).setAction(STOP), flags);
+            int label = alwaysOn ? R.string.vpn_notification_settings : R.string.vpn_notification_disconnect;
+            notification.addAction(new Notification.Action.Builder(null, getString(label), action).build());
         }
         return notification.build();
     }
@@ -1016,7 +1037,7 @@ public final class TunnelService extends VpnService {
 
     private void confirmBlocked(String reason) {
         publish(State.PROTECTING, reason.isEmpty() ? "" : reason + " · Android применяет маршруты блокировки");
-        awaitRoutes(() -> publish(State.BLOCKED, reason.isEmpty() ? "" : reason + " · интернет заблокирован"), () -> {
+        awaitRoutes(() -> publish(State.BLOCKED, reason.isEmpty() ? "" : reason + BLOCKED_SUFFIX), () -> {
             VpnLog.add(VpnLog.Event.PROTECTION_FAILED);
             publish(State.WAITING, reason.isEmpty() ? "Android не подтвердил блокировку трафика" :
                 reason + " · Android не подтвердил блокировку");
@@ -1066,8 +1087,7 @@ public final class TunnelService extends VpnService {
                 stopForeground(STOP_FOREGROUND_REMOVE);
                 NotificationManager notifications = getSystemService(NotificationManager.class);
                 if ((next == State.FAILED || !reason.isEmpty()) && notifications.areNotificationsEnabled()) {
-                    notifications.notify(FAILURE_NOTIFICATION_ID,
-                        notification(reason.isEmpty() ? "Не удалось подключить VPN" : reason, false));
+                    notifications.notify(FAILURE_NOTIFICATION_ID, notification(next, reason, false));
                 }
             });
         }
