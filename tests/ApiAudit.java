@@ -63,11 +63,11 @@ public final class ApiAudit {
         }
     }
 
-    private static void checkLocalPreferences() {
+    private static void checkLocalPreferences() throws Exception {
         var values = new java.util.HashMap<String, Object>();
         SharedPreferences.Editor editor = proxy(SharedPreferences.Editor.class, (self, method, args) -> {
             return switch (method.getName()) {
-                case "putStringSet", "putBoolean", "putString" -> {
+                case "putStringSet", "putBoolean", "putString", "putLong" -> {
                     values.put((String) args[0], args[1]);
                     yield self;
                 }
@@ -115,6 +115,32 @@ public final class ApiAudit {
                 || restored.subscriptionDates().refreshedAt() != 1_000_000L) {
             throw new AssertionError("Restore subscription settings and both dates");
         }
+        var groups = new JSONObject();
+        for (var service : RoutePolicy.Service.values()) groups.put(service.name(), new org.json.JSONArray(service.domains));
+        groups.getJSONArray("OZON").put("media.example.net");
+        var remote = new JSONObject().put("schema", 1).put("revision", 2).put("services", groups);
+        long now = 100_000_000L;
+        store.acceptCatalog(remote.toString(), now);
+        var cached = new SessionStore(prefs).policy();
+        if (cached.catalog.revision() != 2 || !cached.xrayRules().toString().contains("domain:media.example.net")
+                || !store.catalogFresh(now + 1) || store.catalogFresh(now + 86_400_000L)) {
+            throw new AssertionError("Restore the accepted catalog and expire the refresh interval");
+        }
+        var override = cached.withServiceRoute(RoutePolicy.Service.OZON, RoutePolicy.Action.VPN);
+        var route = override.xrayRules().getJSONObject(1);
+        if (!route.getString("outboundTag").equals("vpn") || !route.getJSONArray("domain").toString().contains("media.example.net")) {
+            throw new AssertionError("User override must include remote domains");
+        }
+        groups.getJSONArray("OZON").put("another.example.net");
+        for (int revision : new int[]{2, 1, 3}) {
+            if (revision == 3) groups.remove("GIS");
+            remote.put("revision", revision);
+            try {
+                store.acceptCatalog(remote.toString(), now + 1);
+                throw new AssertionError("Accepted conflicting, old or incomplete catalog");
+            } catch (org.json.JSONException expected) { }
+        }
+        if (!cached.catalog.equals(store.policy().catalog)) throw new AssertionError("Damaged last good snapshot");
     }
 
     private static void checkProbeCancellation() throws IOException {

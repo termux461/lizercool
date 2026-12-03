@@ -234,8 +234,34 @@ final class SessionStore {
     }
 
     RoutePolicy policy() {
-        try { return RoutePolicy.fromJson(new JSONObject(prefs.getString("routing", ""))); }
-        catch (Exception ignored) { return RoutePolicy.defaults(); }
+        RoutePolicy local;
+        try { local = RoutePolicy.fromJson(new JSONObject(prefs.getString("routing", ""))); }
+        catch (Exception ignored) { local = RoutePolicy.defaults(); }
+        return local.withCatalog(routingCatalog());
+    }
+
+    private RoutePolicy.Catalog routingCatalog() {
+        String raw = prefs.getString("routing_catalog", "");
+        if (!raw.isEmpty()) {
+            try { return RoutePolicy.Catalog.parse(new JSONObject(raw)); }
+            catch (Exception invalid) { /* Recover using the bundled catalog. */ }
+        }
+        return RoutePolicy.Catalog.bundled();
+    }
+
+    boolean catalogFresh(long now) {
+        long age = now - prefs.getLong("routing_catalog_checked", 0);
+        return age >= 0 && age < 24 * 60 * 60_000L;
+    }
+
+    void acceptCatalog(String raw, long now) throws org.json.JSONException {
+        var incoming = RoutePolicy.Catalog.parse(new JSONObject(raw));
+        var previous = routingCatalog();
+        if (incoming.revision() < previous.revision() || (incoming.revision() == previous.revision()
+                && !incoming.equals(previous))) throw new org.json.JSONException("Stale or conflicting catalog");
+        var change = prefs.edit().putLong("routing_catalog_checked", now);
+        if (incoming.revision() > previous.revision()) change.putString("routing_catalog", raw);
+        change.apply();
     }
 
     void policy(RoutePolicy value) {

@@ -401,6 +401,7 @@ public final class TunnelService extends VpnService {
                 return;
             }
             RoutePolicy before = current.policy;
+            next = next.withCatalog(before.catalog); // Keep the current connection on its original catalog revision.
             current = new Request(current.server, current.fingerprint, next, current.lease, current.session);
             if (!authorized) {
                 waitForNetwork("Проверяем подписку и выбранный сервер");

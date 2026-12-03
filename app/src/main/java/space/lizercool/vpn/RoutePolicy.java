@@ -83,10 +83,49 @@ final class RoutePolicy {
     // V2Fly domain-list-community, tld-ru and service domains outside those zones.
     private static final List<String> RU_ZONES = List.of("moscow", "ru", "su", "tatar",
         "xn--80adxhks", "xn--80asehdb", "xn--80aswg", "xn--c1avg", "xn--d1acj3b", "xn--p1acf", "xn--p1ai");
-    private static final List<String> RU_DOMAINS = Stream.concat(RU_ZONES.stream(),
-        Arrays.stream(Service.values()).flatMap(service -> service.domains.stream())
-            .filter(domain -> !RU_ZONES.contains(domain.substring(domain.lastIndexOf('.') + 1))))
-        .distinct().map(domain -> "domain:" + domain).collect(Collectors.toList());
+    record Catalog(int revision, Map<Service, List<String>> profiles) {
+        static Catalog bundled() {
+            var profiles = new EnumMap<Service, List<String>>(Service.class);
+            for (Service service : Service.values()) profiles.put(service, service.domains);
+            return new Catalog(0, Collections.unmodifiableMap(profiles));
+        }
+
+        static Catalog parse(JSONObject data) throws JSONException {
+            if (!Integer.valueOf(1).equals(data.get("schema")) || !(data.get("revision") instanceof Integer revision)
+                    || revision < 1) throw new JSONException("Invalid catalog version");
+            var groups = data.getJSONObject("services");
+            if (groups.length() != Service.values().length) throw new JSONException("Incomplete service catalog");
+            var profiles = new EnumMap<Service, List<String>>(Service.class);
+            var owners = new java.util.HashMap<String, Service>();
+            for (Service service : Service.values()) {
+                var hosts = groups.getJSONArray(service.name());
+                if (hosts.length() < 1 || hosts.length() > 64) throw new JSONException("Invalid profile size");
+                var domains = new ArrayList<String>();
+                for (int i = 0; i < hosts.length(); i++) {
+                    if (!(hosts.get(i) instanceof String host) || !host.equals(domain(Kind.DOMAIN, host))
+                            || !host.matches("[a-z0-9.-]+\\.(?:[a-z]{2,63}|xn--[a-z0-9-]+)")
+                            || owners.put(host, service) != null) throw new JSONException("Invalid catalog domain");
+                    domains.add(host);
+                }
+                Collections.sort(domains);
+                profiles.put(service, Collections.unmodifiableList(domains));
+            }
+            for (String host : owners.keySet()) {
+                for (int dot = host.indexOf('.'); dot >= 0; dot = host.indexOf('.', dot + 1)) {
+                    Service parent = owners.get(host.substring(dot + 1));
+                    if (parent != null && parent != owners.get(host)) throw new JSONException("Overlapping service domains");
+                }
+            }
+            return new Catalog(revision, Collections.unmodifiableMap(profiles));
+        }
+
+        List<String> russianDomains() {
+            return Stream.concat(RU_ZONES.stream(), profiles.values().stream().flatMap(List::stream)
+                .filter(host -> !RU_ZONES.contains(host.substring(host.lastIndexOf('.') + 1))))
+                .distinct().map(host -> "domain:" + host).collect(Collectors.toList());
+        }
+    }
+
     private static final List<String> LOCAL_NETWORKS = Arrays.asList("10.0.0.0/8", "172.16.0.0/12",
         "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10");
 
@@ -118,12 +157,14 @@ final class RoutePolicy {
     final boolean killSwitch;
     final Dns dns;
     final Map<Service, Action> services;
+    final Catalog catalog;
 
     RoutePolicy(List<Rule> rules, Action fallback, boolean killSwitch, Dns dns) {
-        this(rules, fallback, killSwitch, dns, Collections.emptyMap());
+        this(rules, fallback, killSwitch, dns, Collections.emptyMap(), Catalog.bundled());
     }
 
-    private RoutePolicy(List<Rule> rules, Action fallback, boolean killSwitch, Dns dns, Map<Service, Action> services) {
+    private RoutePolicy(List<Rule> rules, Action fallback, boolean killSwitch, Dns dns, Map<Service, Action> services, Catalog catalog) {
+        this.catalog = catalog;
         this.services = Collections.unmodifiableMap(services);
         this.rules = Collections.unmodifiableList(new ArrayList<>(rules));
         this.fallback = fallback;
@@ -145,11 +186,15 @@ final class RoutePolicy {
         updated.putAll(services);
         if (action == null) updated.remove(service);
         else updated.put(service, action);
-        return new RoutePolicy(rules, fallback, killSwitch, dns, updated);
+        return new RoutePolicy(rules, fallback, killSwitch, dns, updated, catalog);
     }
 
     RoutePolicy withSettings(List<Rule> rules, Action fallback, boolean killSwitch, Dns dns) {
-        return new RoutePolicy(rules, fallback, killSwitch, dns, services);
+        return new RoutePolicy(rules, fallback, killSwitch, dns, services, catalog);
+    }
+
+    RoutePolicy withCatalog(Catalog value) {
+        return new RoutePolicy(rules, fallback, killSwitch, dns, services, value);
     }
 
     private static String domain(Kind kind, String input) {
@@ -217,13 +262,13 @@ final class RoutePolicy {
         }
         for (var entry : services.entrySet()) {
             var domains = new JSONArray();
-            for (String domain : entry.getKey().domains) domains.put("domain:" + domain);
+            for (String domain : catalog.profiles.get(entry.getKey())) domains.put("domain:" + domain);
             rows.put(new JSONObject().put("type", "field").put("domain", domains)
                 .put("outboundTag", entry.getValue().tag));
         }
         for (Rule rule : ordered) {
             if (rule.kind == Kind.RU_DOMAINS) rows.put(new JSONObject().put("type", "field")
-                .put("domain", new JSONArray(RU_DOMAINS)).put("outboundTag", rule.action.tag));
+                .put("domain", new JSONArray(catalog.russianDomains())).put("outboundTag", rule.action.tag));
         }
         return rows.put(new JSONObject().put("type", "field").put("network", "tcp,udp").put("outboundTag", fallback.tag));
     }
@@ -259,6 +304,6 @@ final class RoutePolicy {
             }
         }
         return new RoutePolicy(rules, Action.valueOf(json.getString("fallback")),
-            json.optBoolean("killSwitch", true), Dns.fromId(json.optString("dns")), services);
+            json.optBoolean("killSwitch", true), Dns.fromId(json.optString("dns")), services, Catalog.bundled());
     }
 }
