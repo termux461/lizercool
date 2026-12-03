@@ -327,8 +327,7 @@ public final class SubscriptionAudit {
         var reloadedStores = RoutePolicy.fromJson(stores.toJson());
         for (var service : List.of(RoutePolicy.Service.WILDBERRIES, RoutePolicy.Service.OZON, RoutePolicy.Service.MAX)) {
             var action = service == RoutePolicy.Service.OZON ? direct : vpn;
-            check(service.domains.stream().allMatch(host ->
-                reloadedStores.rules.contains(new RoutePolicy.Rule(zone, host, action, true))),
+            check(reloadedStores.services.get(service) == action,
                 "Service presets persist independently");
         }
         return policy;
@@ -354,10 +353,8 @@ public final class SubscriptionAudit {
                 }), "Cover every service domain by default: " + domain);
             }
         }
-        for (int i = 0; i < 7; i++) {
-            check(rules.getJSONObject(i).getString("outboundTag").equals("vpn"),
-                "Explicit site rules are evaluated before the category");
-        }
+        check(rules.getJSONObject(rules.length() - 3).getString("outboundTag").equals("vpn"),
+            "Service override precedes the default category");
 
         var oldRules = List.of(new RoutePolicy.Rule(zone, "ru", direct, true),
             new RoutePolicy.Rule(zone, "su", direct, true), new RoutePolicy.Rule(zone, ".рф", direct, true));
@@ -365,9 +362,8 @@ public final class SubscriptionAudit {
         var saved = oldPolicy.toJson();
         saved.remove("format");
         var migrated = RoutePolicy.fromJson(saved);
-        check(migrated.rules.size() == 4 && migrated.rules.containsAll(oldRules)
-            && migrated.rules.get(3).kind() == RoutePolicy.Kind.RU_DOMAINS && migrated.dns == RoutePolicy.Dns.GOOGLE,
-            "Add the group to legacy direct zones without changing stored settings");
+        check(migrated.rules.equals(oldRules) && migrated.dns == RoutePolicy.Dns.GOOGLE,
+            "Never silently widen an existing direct bypass");
         saved.getJSONArray("rules").getJSONObject(0).put("enabled", false);
         check(RoutePolicy.fromJson(saved).rules.size() == 3, "Respect a customized legacy rule");
         check(RoutePolicy.fromJson(oldPolicy.toJson()).rules.size() == 3, "Do not restore a deleted group");
@@ -382,14 +378,19 @@ public final class SubscriptionAudit {
         var original = new RoutePolicy(List.of(unrelated, new RoutePolicy.Rule(exact, "yandex.ru", direct, true),
             new RoutePolicy.Rule(zone, "yandex.net", direct, false)), direct, false, RoutePolicy.Dns.GOOGLE);
         var applied = original.withServiceRoute(RoutePolicy.Service.YANDEX, vpn).withServiceRoute(RoutePolicy.Service.YANDEX, vpn);
-        check(applied.rules.size() == 8 && applied.rules.contains(unrelated) && applied.fallback == direct
+        check(applied.rules.equals(original.rules) && applied.services.size() == 1 && applied.fallback == direct
             && !applied.killSwitch && applied.dns == RoutePolicy.Dns.GOOGLE,
             "Applying the group twice preserves unrelated settings and adds no duplicates");
+        check(applied.withServiceRoute(RoutePolicy.Service.YANDEX, null).xrayRules().toString()
+            .equals(original.xrayRules().toString()), "Inherit restores previous routing exactly");
         var rules = applied.xrayRules();
+        check(rules.getJSONObject(0).getString("outboundTag").equals("direct"), "Manual domain wins");
         var domains = new HashSet<String>();
         for (int i = 0; i < rules.length(); i++) {
             var rule = rules.getJSONObject(i);
-            if (rule.getString("outboundTag").equals("vpn")) domains.add(rule.getJSONArray("domain").getString(0));
+            if (rule.getString("outboundTag").equals("vpn")) {
+                for (Object value : rule.getJSONArray("domain").toList()) domains.add(value.toString());
+            }
         }
         check(domains.equals(Set.of("domain:yandex.ru", "domain:ya.ru", "domain:yandex.net",
             "domain:yastatic.net", "domain:yastat.net", "domain:dzen.ru", "domain:dzeninfra.ru")),

@@ -1532,7 +1532,7 @@ public final class MainActivity extends Activity {
         title("Маршрутизация", "Укажите, какой трафик пойдёт напрямую, а какой через VPN.");
         var fallback = card("Остальной трафик", policy.fallback.label, pale);
         clickable(fallback, () -> chooseRoute("Остальной трафик", policy.fallback,
-            action -> savePolicy(new RoutePolicy(policy.rules, action, policy.killSwitch, policy.dns))));
+            action -> savePolicy(policy.withSettings(policy.rules, action, policy.killSwitch, policy.dns))));
         add(body, fallback, 14);
 
         var dns = card("DNS через VPN", policy.dns.label, card);
@@ -1595,7 +1595,7 @@ public final class MainActivity extends Activity {
         killRow.addView(detail, new LinearLayout.LayoutParams(0, -2, 1));
         Switch kill = toggle("Kill Switch", policy.killSwitch);
         kill.setOnCheckedChangeListener((v, checked) ->
-            savePolicy(new RoutePolicy(policy.rules, policy.fallback, checked, policy.dns)));
+            savePolicy(policy.withSettings(policy.rules, policy.fallback, checked, policy.dns)));
         killRow.addView(kill);
         add(body, killRow, 8);
         var android = card("Системная блокировка VPN", TunnelService.systemProtection(), card);
@@ -1629,7 +1629,14 @@ public final class MainActivity extends Activity {
         var labels = Arrays.stream(services).map(service -> service.label).toArray(String[]::new);
         dialogBuilder().setTitle("Российские сервисы").setItems(labels, (dialog, index) -> {
             var service = services[index];
-            chooseRoute(service.label, null, action -> savePolicy(policy.withServiceRoute(service, action)));
+            var selected = policy.services.get(service);
+            dialogBuilder().setTitle(service.label).setSingleChoiceItems(
+                new String[]{"По общим правилам", "Напрямую", "Через VPN"}, selected == null ? 0 : selected.ordinal() + 1,
+                (choice, position) -> {
+                    choice.dismiss();
+                    var action = position == 0 ? null : RoutePolicy.Action.values()[position - 1];
+                    if (action != selected) savePolicy(policy.withServiceRoute(service, action));
+                }).setNegativeButton("Закрыть", null).show();
         }).setNegativeButton("Закрыть", null).show();
     }
 
@@ -1639,7 +1646,7 @@ public final class MainActivity extends Activity {
         dialogBuilder().setTitle("DNS через VPN").setSingleChoiceItems(labels, policy.dns.ordinal(), (dialog, index) -> {
             dialog.dismiss();
             if (profiles[index] != policy.dns) {
-                savePolicy(new RoutePolicy(policy.rules, policy.fallback, policy.killSwitch, profiles[index]));
+                savePolicy(policy.withSettings(policy.rules, policy.fallback, policy.killSwitch, profiles[index]));
             }
         }).setNegativeButton("Закрыть", null).show();
     }
@@ -1648,7 +1655,7 @@ public final class MainActivity extends Activity {
         var rules = new ArrayList<>(policy.rules);
         if (index < 0) rules.add(rule);
         else rules.set(index, rule);
-        savePolicy(new RoutePolicy(rules, policy.fallback, policy.killSwitch, policy.dns));
+        savePolicy(policy.withSettings(rules, policy.fallback, policy.killSwitch, policy.dns));
     }
 
     private AlertDialog.Builder dialogBuilder() {
@@ -1718,7 +1725,7 @@ public final class MainActivity extends Activity {
         if (old != null) builder.setNeutralButton("Удалить", (d, w) -> {
             var next = new ArrayList<>(policy.rules);
             next.remove(position);
-            savePolicy(new RoutePolicy(next, policy.fallback, policy.killSwitch, policy.dns));
+            savePolicy(policy.withSettings(next, policy.fallback, policy.killSwitch, policy.dns));
         });
         var dialog = builder.create();
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {

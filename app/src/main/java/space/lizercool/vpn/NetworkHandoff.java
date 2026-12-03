@@ -100,8 +100,9 @@ final class NetworkHandoff<N> {
     }
 
     void starting(Path<N> path) {
+        // Reloading the same path retains its promotion cooldown against a failing Wi-Fi network.
+        connected = connected && path.equals(running);
         running = path;
-        connected = false;
     }
 
     int dnsOffset(Path<N> path) {

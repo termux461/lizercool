@@ -8,6 +8,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.EnumMap;
+import java.util.Map;
 import java.util.List;
 import java.util.Locale;
 import java.util.stream.Collectors;
@@ -78,7 +80,6 @@ final class RoutePolicy {
     }
 
     private static final int FORMAT = 2;
-    private static final List<String> LEGACY_RU_ZONES = List.of("ru", "su", "xn--p1ai");
     // V2Fly domain-list-community, tld-ru and service domains outside those zones.
     private static final List<String> RU_ZONES = List.of("moscow", "ru", "su", "tatar",
         "xn--80adxhks", "xn--80asehdb", "xn--80aswg", "xn--c1avg", "xn--d1acj3b", "xn--p1acf", "xn--p1ai");
@@ -116,8 +117,14 @@ final class RoutePolicy {
     final Action fallback;
     final boolean killSwitch;
     final Dns dns;
+    final Map<Service, Action> services;
 
     RoutePolicy(List<Rule> rules, Action fallback, boolean killSwitch, Dns dns) {
+        this(rules, fallback, killSwitch, dns, Collections.emptyMap());
+    }
+
+    private RoutePolicy(List<Rule> rules, Action fallback, boolean killSwitch, Dns dns, Map<Service, Action> services) {
+        this.services = Collections.unmodifiableMap(services);
         this.rules = Collections.unmodifiableList(new ArrayList<>(rules));
         this.fallback = fallback;
         this.killSwitch = killSwitch;
@@ -134,11 +141,15 @@ final class RoutePolicy {
     }
 
     RoutePolicy withServiceRoute(Service service, Action action) {
-        var updated = new ArrayList<>(rules);
-        updated.removeIf(rule -> (rule.kind == Kind.DOMAIN || rule.kind == Kind.ZONE)
-            && service.domains.contains(rule.value));
-        for (String domain : service.domains) updated.add(new Rule(Kind.ZONE, domain, action, true));
-        return new RoutePolicy(updated, fallback, killSwitch, dns);
+        var updated = new EnumMap<Service, Action>(Service.class);
+        updated.putAll(services);
+        if (action == null) updated.remove(service);
+        else updated.put(service, action);
+        return new RoutePolicy(rules, fallback, killSwitch, dns, updated);
+    }
+
+    RoutePolicy withSettings(List<Rule> rules, Action fallback, boolean killSwitch, Dns dns) {
+        return new RoutePolicy(rules, fallback, killSwitch, dns, services);
     }
 
     private static String domain(Kind kind, String input) {
@@ -194,15 +205,25 @@ final class RoutePolicy {
         var ordered = rules.stream().filter(Rule::enabled).sorted(Comparator.comparing(Rule::kind)
             .thenComparing(Comparator.comparingInt(Rule::specificity).reversed())).collect(Collectors.toList());
         for (Rule rule : ordered) {
+            if (rule.kind == Kind.RU_DOMAINS) continue;
             JSONObject row = new JSONObject().put("type", "field").put("outboundTag", rule.action.tag);
             switch (rule.kind) {
                 case DOMAIN -> row.put("domain", new JSONArray().put("full:" + rule.value));
                 case ZONE -> row.put("domain", new JSONArray().put("domain:" + rule.value));
                 case IP -> row.put("ip", new JSONArray().put(rule.value));
                 case LAN -> row.put("ip", new JSONArray(LOCAL_NETWORKS));
-                case RU_DOMAINS -> row.put("domain", new JSONArray(RU_DOMAINS));
             }
             rows.put(row);
+        }
+        for (var entry : services.entrySet()) {
+            var domains = new JSONArray();
+            for (String domain : entry.getKey().domains) domains.put("domain:" + domain);
+            rows.put(new JSONObject().put("type", "field").put("domain", domains)
+                .put("outboundTag", entry.getValue().tag));
+        }
+        for (Rule rule : ordered) {
+            if (rule.kind == Kind.RU_DOMAINS) rows.put(new JSONObject().put("type", "field")
+                .put("domain", new JSONArray(RU_DOMAINS)).put("outboundTag", rule.action.tag));
         }
         return rows.put(new JSONObject().put("type", "field").put("network", "tcp,udp").put("outboundTag", fallback.tag));
     }
@@ -211,7 +232,9 @@ final class RoutePolicy {
         JSONArray data = new JSONArray();
         for (Rule rule : rules) data.put(new JSONObject().put("kind", rule.kind.name()).put("value", rule.value)
             .put("action", rule.action.name()).put("enabled", rule.enabled));
-        return new JSONObject().put("format", FORMAT).put("rules", data).put("fallback", fallback.name())
+        var overrides = new JSONObject();
+        for (var entry : services.entrySet()) overrides.put(entry.getKey().name(), entry.getValue().name());
+        return new JSONObject().put("services", overrides).put("format", FORMAT).put("rules", data).put("fallback", fallback.name())
             .put("killSwitch", killSwitch).put("dns", dns.name());
     }
 
@@ -228,13 +251,14 @@ final class RoutePolicy {
         if (json.optBoolean("lanDirect", false) && rules.stream().noneMatch(rule -> rule.kind == Kind.LAN)) {
             rules.add(new Rule(Kind.LAN, "", Action.DIRECT, true));
         }
-        if (json.optInt("format", 1) < FORMAT
-                && rules.stream().noneMatch(rule -> rule.kind == Kind.RU_DOMAINS)
-                && LEGACY_RU_ZONES.stream().allMatch(zone ->
-                    rules.contains(new Rule(Kind.ZONE, zone, Action.DIRECT, true)))) {
-            rules.add(new Rule(Kind.RU_DOMAINS, "", Action.DIRECT, true));
+        var services = new EnumMap<Service, Action>(Service.class);
+        var overrides = json.optJSONObject("services");
+        for (Service service : Service.values()) {
+            if (overrides != null && overrides.has(service.name())) {
+                services.put(service, Action.valueOf(overrides.getString(service.name())));
+            }
         }
         return new RoutePolicy(rules, Action.valueOf(json.getString("fallback")),
-            json.optBoolean("killSwitch", true), Dns.fromId(json.optString("dns")));
+            json.optBoolean("killSwitch", true), Dns.fromId(json.optString("dns")), services);
     }
 }
