@@ -5,6 +5,9 @@ import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -172,10 +175,22 @@ public final class SubscriptionAudit {
             check(dnsOut.getJSONObject("settings").getJSONArray("rules").getJSONObject(0).getString("qType").equals("1,28")
                 && dnsOut.getJSONObject("streamSettings").getJSONObject("sockopt").getString("dialerProxy").equals("vpn"),
                 "Address DNS uses DoH and other query types can only dial the public resolver via VLESS");
+            check(config.getJSONObject("dns").getJSONArray("servers").getString(0).equals("https://dns.google/dns-query")
+                && dnsOut.getJSONObject("settings").getString("rewriteAddress").equals("8.8.8.8")
+                && config.getJSONObject("dns").getJSONObject("hosts").getString("full:dns.google").equals("8.8.8.8")
+                && !resolved.hosts().has("full:dns.google"),
+                "The selected DNS profile applies to both DoH and TCP DNS");
             check("53".equals(localRules.getJSONObject(0).getString("port"))
                 && "dns-out".equals(localRules.getJSONObject(0).getString("outboundTag"))
                 && "vpn".equals(localRules.getJSONObject(1).getString("outboundTag")), "DNS is handled before direct rules");
-            if (args.length == 1) Files.writeString(Path.of(args[0], "config-" + i + ".json"), config.toString());
+            if (args.length == 1) {
+                Files.writeString(Path.of(args[0], "config-" + i + ".json"), config.toString());
+                if (i == 0) {
+                    var yandex = Xray.config(resolved, RoutePolicy.defaults().withServiceRoute(RoutePolicy.Service.YANDEX, RoutePolicy.Action.VPN),
+                        17, 18081, "tunnel-test-credential");
+                    Files.writeString(Path.of(args[0], "config-yandex.json"), yandex.toString());
+                }
+            }
         }
         check(PingEndpoint.CLOUDFLARE.url().equals("https://cp.cloudflare.com/generate_204")
             && PingEndpoint.GOOGLE.url().equals("https://www.google.com/generate_204")
@@ -244,7 +259,7 @@ public final class SubscriptionAudit {
             new RoutePolicy.Rule(ip, "2001:db8::5/64", vpn, true),
             new RoutePolicy.Rule(ip, "2001:db8::4", direct, true),
             new RoutePolicy.Rule(RoutePolicy.Kind.LAN, "", vpn, true),
-            new RoutePolicy.Rule(zone, ".net", direct, false)), vpn, true);
+            new RoutePolicy.Rule(zone, ".net", direct, false)), vpn, true, RoutePolicy.Dns.GOOGLE);
         JSONArray generated = policy.xrayRules();
         String[] domains = {"full:example.com", "domain:xn--p1ai", "domain:co.uk", "domain:com", "domain:ru", "domain:uk"};
         String[] tags = {"direct", "direct", "vpn", "vpn", "direct", "direct"};
@@ -263,7 +278,9 @@ public final class SubscriptionAudit {
             "LAN can use VPN and covers private or link-local ranges in both families");
         check(generated.length() == 12 && "vpn".equals(generated.getJSONObject(11).getString("outboundTag")),
             "Ignore disabled rules and retain fallback");
-        check(RoutePolicy.fromJson(policy.toJson()).rules.equals(policy.rules), "New rule types round-trip");
+        var roundTrip = RoutePolicy.fromJson(policy.toJson());
+        check(roundTrip.rules.equals(policy.rules) && roundTrip.dns == RoutePolicy.Dns.GOOGLE,
+            "Routing rules and DNS profile round-trip");
         check(new RoutePolicy.Rule(zone, "。рф。", direct, true).value().equals("xn--p1ai"),
             "Accept a single trailing root separator in an IDN");
         for (String value : Arrays.asList(".com..", ".рф。。", "example.org..")) {
@@ -274,17 +291,18 @@ public final class SubscriptionAudit {
         }
 
         RoutePolicy defaults = RoutePolicy.defaults();
-        check(defaults.killSwitch && defaults.fallback == vpn && defaults.rules.size() == 4
-            && defaults.rules.stream().allMatch(rule -> rule.action() == direct && rule.enabled())
-            && defaults.rules.stream().map(RoutePolicy.Rule::display)
-                .collect(java.util.stream.Collectors.toList()).equals(Arrays.asList(".ru", ".su", ".рф", "Локальные сети")),
-            "Fresh install routing defaults and no forced .com rule");
+        check(defaults.killSwitch && defaults.fallback == vpn && defaults.dns == RoutePolicy.Dns.CLOUDFLARE
+            && defaults.rules.size() == 2 && defaults.rules.stream().allMatch(rule -> rule.action() == direct && rule.enabled())
+            && defaults.rules.get(0).kind() == RoutePolicy.Kind.RU_DOMAINS
+            && defaults.rules.get(1).kind() == RoutePolicy.Kind.LAN,
+            "Fresh installs route Russian domains and local networks directly");
 
         JSONObject legacy = new JSONObject().put("fallback", "DIRECT").put("killSwitch", false).put("lanDirect", true)
             .put("rules", new JSONArray().put(new JSONObject().put("zone", true).put("value", "com")
                 .put("action", "VPN").put("enabled", false)));
         RoutePolicy restored = RoutePolicy.fromJson(legacy);
-        check(restored.fallback == direct && !restored.killSwitch && restored.rules.size() == 2
+        check(restored.fallback == direct && !restored.killSwitch && restored.dns == RoutePolicy.Dns.CLOUDFLARE
+            && restored.rules.size() == 2
             && restored.rules.get(0).kind() == zone && !restored.rules.get(0).enabled()
             && restored.rules.get(1).kind() == RoutePolicy.Kind.LAN && restored.rules.get(1).action() == direct,
             "Preserve explicit legacy .com, fallback and LAN choices");
@@ -298,10 +316,85 @@ public final class SubscriptionAudit {
         }
         try {
             new RoutePolicy(Arrays.asList(new RoutePolicy.Rule(ip, "192.0.2.1/24", direct, true),
-                new RoutePolicy.Rule(ip, "192.0.2.8/24", vpn, true)), vpn, true);
+                new RoutePolicy.Rule(ip, "192.0.2.8/24", vpn, true)), vpn, true, RoutePolicy.Dns.CLOUDFLARE);
             throw new AssertionError("Accepted duplicate canonical network");
         } catch (IllegalArgumentException expected) { }
+        checkYandexRoute();
+        checkRussianDomains(defaults);
+        var stores = defaults.withServiceRoute(RoutePolicy.Service.WILDBERRIES, vpn)
+            .withServiceRoute(RoutePolicy.Service.OZON, direct)
+            .withServiceRoute(RoutePolicy.Service.MAX, vpn);
+        var reloadedStores = RoutePolicy.fromJson(stores.toJson());
+        for (var service : List.of(RoutePolicy.Service.WILDBERRIES, RoutePolicy.Service.OZON, RoutePolicy.Service.MAX)) {
+            var action = service == RoutePolicy.Service.OZON ? direct : vpn;
+            check(reloadedStores.services.get(service) == action,
+                "Service presets persist independently");
+        }
         return policy;
+    }
+
+    private static void checkRussianDomains(RoutePolicy defaults) throws Exception {
+        var direct = RoutePolicy.Action.DIRECT;
+        var vpn = RoutePolicy.Action.VPN;
+        var zone = RoutePolicy.Kind.ZONE;
+        var rules = defaults.withServiceRoute(RoutePolicy.Service.YANDEX, vpn).xrayRules();
+        var imported = rules.getJSONObject(rules.length() - 2);
+        var domains = imported.getJSONArray("domain").toList();
+        check(imported.getString("outboundTag").equals("direct")
+            && domains.containsAll(List.of("domain:ru", "domain:su", "domain:xn--p1ai", "domain:yastatic.net",
+                "domain:wbstatic.net", "domain:ozon.com", "domain:rustore.tv", "domain:2gis.com"))
+            && !domains.contains("domain:net") && !domains.contains("domain:com")
+            && !domains.contains("domain:max.ru"), "Keep service routes compact and avoid overriding the entire .net or .com zone");
+        for (var service : RoutePolicy.Service.values()) {
+            for (String domain : service.domains) {
+                check(domains.stream().anyMatch(rule -> {
+                    String suffix = rule.toString().substring("domain:".length());
+                    return domain.equals(suffix) || domain.endsWith("." + suffix);
+                }), "Cover every service domain by default: " + domain);
+            }
+        }
+        check(rules.getJSONObject(rules.length() - 3).getString("outboundTag").equals("vpn"),
+            "Service override precedes the default category");
+
+        var oldRules = List.of(new RoutePolicy.Rule(zone, "ru", direct, true),
+            new RoutePolicy.Rule(zone, "su", direct, true), new RoutePolicy.Rule(zone, ".рф", direct, true));
+        var oldPolicy = new RoutePolicy(oldRules, vpn, true, RoutePolicy.Dns.GOOGLE);
+        var saved = oldPolicy.toJson();
+        saved.remove("format");
+        var migrated = RoutePolicy.fromJson(saved);
+        check(migrated.rules.equals(oldRules) && migrated.dns == RoutePolicy.Dns.GOOGLE,
+            "Never silently widen an existing direct bypass");
+        saved.getJSONArray("rules").getJSONObject(0).put("enabled", false);
+        check(RoutePolicy.fromJson(saved).rules.size() == 3, "Respect a customized legacy rule");
+        check(RoutePolicy.fromJson(oldPolicy.toJson()).rules.size() == 3, "Do not restore a deleted group");
+    }
+
+    private static void checkYandexRoute() throws Exception {
+        var exact = RoutePolicy.Kind.DOMAIN;
+        var zone = RoutePolicy.Kind.ZONE;
+        var direct = RoutePolicy.Action.DIRECT;
+        var vpn = RoutePolicy.Action.VPN;
+        var unrelated = new RoutePolicy.Rule(exact, "example.org", direct, true);
+        var original = new RoutePolicy(List.of(unrelated, new RoutePolicy.Rule(exact, "yandex.ru", direct, true),
+            new RoutePolicy.Rule(zone, "yandex.net", direct, false)), direct, false, RoutePolicy.Dns.GOOGLE);
+        var applied = original.withServiceRoute(RoutePolicy.Service.YANDEX, vpn).withServiceRoute(RoutePolicy.Service.YANDEX, vpn);
+        check(applied.rules.equals(original.rules) && applied.services.size() == 1 && applied.fallback == direct
+            && !applied.killSwitch && applied.dns == RoutePolicy.Dns.GOOGLE,
+            "Applying the group twice preserves unrelated settings and adds no duplicates");
+        check(applied.withServiceRoute(RoutePolicy.Service.YANDEX, null).xrayRules().toString()
+            .equals(original.xrayRules().toString()), "Inherit restores previous routing exactly");
+        var rules = applied.xrayRules();
+        check(rules.getJSONObject(0).getString("outboundTag").equals("direct"), "Manual domain wins");
+        var domains = new HashSet<String>();
+        for (int i = 0; i < rules.length(); i++) {
+            var rule = rules.getJSONObject(i);
+            if (rule.getString("outboundTag").equals("vpn")) {
+                for (Object value : rule.getJSONArray("domain").toList()) domains.add(value.toString());
+            }
+        }
+        check(domains.equals(Set.of("domain:yandex.ru", "domain:ya.ru", "domain:yandex.net",
+            "domain:yastatic.net", "domain:yastat.net", "domain:dzen.ru", "domain:dzeninfra.ru")),
+            "Apply the same route to each root and its subdomains");
     }
 
     private static void checkNullXhttpExtra(JSONObject original, RoutePolicy policy, Xray.PeerLookup lookup, Path fixtures) throws Exception {

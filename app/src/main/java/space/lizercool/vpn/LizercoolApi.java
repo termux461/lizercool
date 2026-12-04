@@ -224,10 +224,7 @@ final class LizercoolApi {
             throw new IOException("Не удалось проверить адрес сервиса.");
         }
         HttpURLConnection c = connection(url);
-        c.setInstanceFollowRedirects(false);
-        c.setConnectTimeout(12_000);
-        c.setReadTimeout(15_000);
-        c.setRequestProperty("User-Agent", userAgent);
+        configureRequest(c, userAgent);
         if (!cookie.isEmpty()) c.setRequestProperty("Cookie", cookie);
         if (payload == null) return c;
         try {
@@ -255,18 +252,45 @@ final class LizercoolApi {
         });
     }
 
+    private static void configureRequest(HttpURLConnection c, String userAgent) {
+        c.setInstanceFollowRedirects(false);
+        c.setConnectTimeout(12_000);
+        c.setReadTimeout(15_000);
+        c.setRequestProperty("User-Agent", userAgent);
+    }
+
+    static String routingCatalog(String cookie) throws IOException {
+        if (!validSessionCookie(cookie)) throw new SessionExpired();
+        URL url = new URL(ORIGIN + "/api/routing/v1/catalog");
+        HttpURLConnection c = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
+        configureRequest(c, "Lizercool (Android)");
+        c.setUseCaches(false);
+        c.setRequestProperty("Cache-Control", "no-cache, no-store");
+        c.setRequestProperty("Cookie", cookie);
+        c.setRequestProperty("Accept", "application/json");
+        return read(c, false, 65536, true);
+    }
+
     private static String read(HttpURLConnection c, boolean subscription) throws IOException {
+        return read(c, subscription, MAX_BODY, false);
+    }
+
+    private static String read(HttpURLConnection c, boolean subscription, int maxBody, boolean requireJson) throws IOException {
         try {
             int status = c.getResponseCode();
             checkStatus(status);
             String contentType = c.getContentType();
+            if (requireJson && (status != 200 || contentType == null
+                    || !"application/json".equalsIgnoreCase(contentType.split(";", 2)[0].trim()))) {
+                throw new IOException("Каталог маршрутизации недоступен.");
+            }
             if (subscription && contentType != null && contentType.toLowerCase(java.util.Locale.ROOT).contains("text/html")) {
                 throw new Failure(status, "Remnawave вернул веб-страницу вместо списка серверов.");
             }
             try (InputStream in = c.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                 byte[] buffer = new byte[4096];
                 for (int bytes; (bytes = in.read(buffer)) != -1;) {
-                    if (out.size() + bytes > MAX_BODY) throw new IOException("Ответ сервиса слишком большой.");
+                    if (out.size() + bytes > maxBody) throw new IOException("Ответ сервиса слишком большой.");
                     out.write(buffer, 0, bytes);
                 }
                 return new String(out.toByteArray(), StandardCharsets.UTF_8);

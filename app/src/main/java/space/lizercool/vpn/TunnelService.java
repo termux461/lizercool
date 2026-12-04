@@ -401,15 +401,18 @@ public final class TunnelService extends VpnService {
                 return;
             }
             RoutePolicy before = current.policy;
+            next = next.withCatalog(before.catalog); // Keep the current connection on its original catalog revision.
             current = new Request(current.server, current.fingerprint, next, current.lease, current.session);
             if (!authorized) {
                 waitForNetwork("Проверяем подписку и выбранный сервер");
                 reconcile();
                 return;
             }
-            if (!next.rules.equals(before.rules) || next.fallback != before.fallback) {
-                handoff.begin();
-                reconcile();
+            if (!next.rules.equals(before.rules) || !next.services.equals(before.services)
+                    || next.fallback != before.fallback || next.dns != before.dns) {
+                var running = handoff.running();
+                if (running != null) startCore(running);
+                else reconcile();
             } else if (next.killSwitch != before.killSwitch && !coreRunning) {
                 waitForNetwork();
             }
@@ -838,11 +841,11 @@ public final class TunnelService extends VpnService {
     }
 
     private void launchCore(NetworkHandoff.Path<Network> path, Xray.ResolvedServer server) {
-        startNative(path, server, current != null && (current.policy.killSwitch || systemAlwaysOn()), false);
+        startNative(path, server, current != null && (current.policy.killSwitch || systemAlwaysOn()));
     }
 
     private void startNative(NetworkHandoff.Path<Network> path, Xray.ResolvedServer server,
-                             boolean preflight, boolean pathVerified) {
+                             boolean preflight) {
         if (current == null || stopQueued) return;
         if (!current.lease.validAt(SystemClock.elapsedRealtime())) {
             accessLost(EXPIRED);
@@ -879,12 +882,8 @@ public final class TunnelService extends VpnService {
                 return;
             }
             health = new Health(path, port, password, new ProxyGet.Cancellation(), preflight ? server : null);
-            if (pathVerified) {
-                finishHealth(health, true);
-            } else {
-                publishConnecting("Проверяем ответ сервера через VPN");
-                checkHealth(health);
-            }
+            publishConnecting(preflight ? "Проверяем ответ сервера через VPN" : "Проверяем туннель и DNS");
+            checkHealth(health);
         } catch (Exception | LinkageError failure) {
             // Core errors can contain subscription credentials. UI exposes a state only.
             retryCore(path, "Xray не запустился · повторяем подключение");
@@ -899,7 +898,8 @@ public final class TunnelService extends VpnService {
         }
         healthIo.execute(() -> {
             boolean ready = probeEndpoints(probe);
-            execute(() -> finishHealth(probe, ready));
+            boolean dnsReady = !ready || probe.preflightServer != null || tunnelDnsResponds(probe);
+            execute(() -> finishHealth(probe, ready, dnsReady));
         });
     }
 
@@ -916,7 +916,22 @@ public final class TunnelService extends VpnService {
         return false;
     }
 
-    private void finishHealth(Health probe, boolean ready) {
+    private boolean tunnelDnsResponds(Health probe) {
+        // Bind to this VPN before sending to its virtual DNS address, even during a handoff.
+        try {
+            Network vpn = networkManager.getActiveNetwork();
+            if (vpn == null || !routesInstalled(vpn) || probe.cancellation.cancelled()) return false;
+            try (var socket = new java.net.DatagramSocket()) {
+                vpn.bindSocket(socket);
+                socket.connect(InetAddress.getByName(Xray.TUN_DNS), 53);
+                return TunnelDnsProbe.query(socket);
+            }
+        } catch (IOException | RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private void finishHealth(Health probe, boolean ready, boolean dnsReady) {
         if (disposed || health != probe || current == null || stopQueued) return;
         if (!current.lease.validAt(SystemClock.elapsedRealtime())) {
             accessLost(EXPIRED);
@@ -925,7 +940,12 @@ public final class TunnelService extends VpnService {
                 retryCore(probe.path, "Android не подтвердил маршруты VPN");
                 return;
             }
-            startNative(probe.path, probe.preflightServer, false, true);
+            startNative(probe.path, probe.preflightServer, false);
+        } else if (!dnsReady) {
+            reconnecting |= state == State.CONNECTED;
+            publishConnecting("Нет ответа DNS через туннель");
+            if (++healthFailures < 2) healthTimer = schedule(() -> checkHealth(probe), 1_000);
+            else retryCore(probe.path, "DNS через туннель недоступен");
         } else if (ready) {
             healthFailures = 0;
             reconnecting = false;
@@ -954,7 +974,10 @@ public final class TunnelService extends VpnService {
     }
 
     private boolean routesInstalled() {
-        Network network = networkManager.getActiveNetwork();
+        return routesInstalled(networkManager.getActiveNetwork());
+    }
+
+    private boolean routesInstalled(Network network) {
         if (network == null) return false;
         NetworkCapabilities capabilities = networkManager.getNetworkCapabilities(network);
         if (capabilities == null || !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false;

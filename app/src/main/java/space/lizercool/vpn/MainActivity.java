@@ -61,6 +61,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -182,6 +183,7 @@ public final class MainActivity extends Activity {
                 if (isDestroyed()) return;
                 storageUnavailable = saved.unavailable();
                 cookie = saved.cookie();
+                if (!cookie.isEmpty()) RoutingCatalogJob.ensureScheduled(this);
                 busy = false;
                 syncCatalog();
                 render();
@@ -1531,8 +1533,16 @@ public final class MainActivity extends Activity {
         title("Маршрутизация", "Укажите, какой трафик пойдёт напрямую, а какой через VPN.");
         var fallback = card("Остальной трафик", policy.fallback.label, pale);
         clickable(fallback, () -> chooseRoute("Остальной трафик", policy.fallback,
-            action -> savePolicy(new RoutePolicy(policy.rules, action, policy.killSwitch))));
+            action -> savePolicy(policy.withSettings(policy.rules, action, policy.killSwitch, policy.dns))));
         add(body, fallback, 14);
+
+        var dns = card("DNS через VPN", policy.dns.label, card);
+        clickable(dns, this::chooseDns);
+        add(body, dns, 8);
+
+        var services = card("Российские сервисы", "Маршрут для Яндекса, Ozon, MAX и других", card);
+        clickable(services, this::chooseServiceRoute);
+        add(body, services, 8);
 
         add(body, text("Правила", 21, ink, true), 18);
         add(body, button("Добавить правило", primary, Color.WHITE, () -> editRule(-1)), 8);
@@ -1548,8 +1558,12 @@ public final class MainActivity extends Activity {
             copy.setGravity(Gravity.CENTER_VERTICAL);
             copy.setMinimumHeight(dp(48));
             copy.addView(text(rule.display(), 16, ink, true));
-            if (rule.kind() != RoutePolicy.Kind.LAN) copy.addView(text(rule.kind().label, 12, muted, false));
-            else copy.addView(text("Частные и link-local адреса IPv4 и IPv6", 12, muted, false));
+            String hint = switch (rule.kind()) {
+                case LAN -> getString(R.string.route_local_networks_hint);
+                case RU_DOMAINS -> getString(R.string.route_russian_domains_hint);
+                default -> rule.kind().label;
+            };
+            copy.addView(text(hint, 12, muted, false));
             clickable(copy, () -> editRule(index));
             heading.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
             Switch enabled = toggle("Правило " + rule.display(), rule.enabled());
@@ -1581,7 +1595,8 @@ public final class MainActivity extends Activity {
         add(detail, text("При обрыве блокирует IPv4, IPv6 и DNS, пока Android держит туннель Lizercool.", 13, muted, false), 3);
         killRow.addView(detail, new LinearLayout.LayoutParams(0, -2, 1));
         Switch kill = toggle("Kill Switch", policy.killSwitch);
-        kill.setOnCheckedChangeListener((v, checked) -> savePolicy(new RoutePolicy(policy.rules, policy.fallback, checked)));
+        kill.setOnCheckedChangeListener((v, checked) ->
+            savePolicy(policy.withSettings(policy.rules, policy.fallback, checked, policy.dns)));
         killRow.addView(kill);
         add(body, killRow, 8);
         var android = card("Системная блокировка VPN", TunnelService.systemProtection(), card);
@@ -1601,7 +1616,8 @@ public final class MainActivity extends Activity {
     }
 
     private void chooseRoute(String name, RoutePolicy.Action selected, java.util.function.Consumer<RoutePolicy.Action> apply) {
-        dialogBuilder().setTitle(name).setSingleChoiceItems(new String[]{"Напрямую", "Через VPN"}, selected.ordinal(),
+        dialogBuilder().setTitle(name).setSingleChoiceItems(new String[]{"Напрямую", "Через VPN"},
+            selected == null ? -1 : selected.ordinal(),
             (dialog, index) -> {
                 dialog.dismiss();
                 RoutePolicy.Action route = RoutePolicy.Action.values()[index];
@@ -1609,11 +1625,38 @@ public final class MainActivity extends Activity {
             }).setNegativeButton("Закрыть", null).show();
     }
 
+    private void chooseServiceRoute() {
+        var services = RoutePolicy.Service.values();
+        var labels = Arrays.stream(services).map(service -> service.label).toArray(String[]::new);
+        dialogBuilder().setTitle("Российские сервисы").setItems(labels, (dialog, index) -> {
+            var service = services[index];
+            var selected = policy.services.get(service);
+            dialogBuilder().setTitle(service.label).setSingleChoiceItems(
+                new String[]{"По общим правилам", "Напрямую", "Через VPN"}, selected == null ? 0 : selected.ordinal() + 1,
+                (choice, position) -> {
+                    choice.dismiss();
+                    var action = position == 0 ? null : RoutePolicy.Action.values()[position - 1];
+                    if (action != selected) savePolicy(policy.withServiceRoute(service, action));
+                }).setNegativeButton("Закрыть", null).show();
+        }).setNegativeButton("Закрыть", null).show();
+    }
+
+    private void chooseDns() {
+        var profiles = RoutePolicy.Dns.values();
+        var labels = Arrays.stream(profiles).map(dns -> dns.label).toArray(String[]::new);
+        dialogBuilder().setTitle("DNS через VPN").setSingleChoiceItems(labels, policy.dns.ordinal(), (dialog, index) -> {
+            dialog.dismiss();
+            if (profiles[index] != policy.dns) {
+                savePolicy(policy.withSettings(policy.rules, policy.fallback, policy.killSwitch, profiles[index]));
+            }
+        }).setNegativeButton("Закрыть", null).show();
+    }
+
     private void updateRule(int index, RoutePolicy.Rule rule) {
         var rules = new ArrayList<>(policy.rules);
         if (index < 0) rules.add(rule);
         else rules.set(index, rule);
-        savePolicy(new RoutePolicy(rules, policy.fallback, policy.killSwitch));
+        savePolicy(policy.withSettings(rules, policy.fallback, policy.killSwitch, policy.dns));
     }
 
     private AlertDialog.Builder dialogBuilder() {
@@ -1651,15 +1694,16 @@ public final class MainActivity extends Activity {
         EditText value = dialogInput(context, "");
         value.setId(View.generateViewId());
         fieldName.setLabelFor(value.getId());
-        if (old != null && old.kind() != RoutePolicy.Kind.LAN) value.setText(old.display());
-        var lane = text("Частные и link-local адреса IPv4 и IPv6.", 14, muted, false);
+        if (old != null && old.kind().takesValue()) value.setText(old.display());
+        var ruleHint = text("", 14, muted, false);
         Runnable showInput = () -> {
             RoutePolicy.Kind kind = kinds[type.getSelectedItemPosition()];
-            fieldName.setVisibility(kind == RoutePolicy.Kind.LAN ? View.GONE : View.VISIBLE);
-            value.setVisibility(kind == RoutePolicy.Kind.LAN ? View.GONE : View.VISIBLE);
-            lane.setVisibility(kind == RoutePolicy.Kind.LAN ? View.VISIBLE : View.GONE);
-            lane.setText(R.string.route_local_networks_hint);
-            lane.setTextColor(muted);
+            fieldName.setVisibility(kind.takesValue() ? View.VISIBLE : View.GONE);
+            value.setVisibility(kind.takesValue() ? View.VISIBLE : View.GONE);
+            ruleHint.setVisibility(kind.takesValue() ? View.GONE : View.VISIBLE);
+            ruleHint.setText(kind == RoutePolicy.Kind.RU_DOMAINS
+                ? R.string.route_russian_domains_hint : R.string.route_local_networks_hint);
+            ruleHint.setTextColor(muted);
             value.setHint(kind.example);
             value.setError(null);
         };
@@ -1673,7 +1717,7 @@ public final class MainActivity extends Activity {
         add(inner, type, 2);
         add(inner, fieldName, 12);
         add(inner, value, 2);
-        add(inner, lane, 8);
+        add(inner, ruleHint, 8);
         add(inner, text("Направление трафика", 13, muted, true), 14);
         add(inner, action, 3);
         showInput.run();
@@ -1682,7 +1726,7 @@ public final class MainActivity extends Activity {
         if (old != null) builder.setNeutralButton("Удалить", (d, w) -> {
             var next = new ArrayList<>(policy.rules);
             next.remove(position);
-            savePolicy(new RoutePolicy(next, policy.fallback, policy.killSwitch));
+            savePolicy(policy.withSettings(next, policy.fallback, policy.killSwitch, policy.dns));
         });
         var dialog = builder.create();
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
@@ -1694,10 +1738,10 @@ public final class MainActivity extends Activity {
                 updateRule(position, rule);
                 dialog.dismiss();
             } catch (IllegalArgumentException failure) {
-                if (kind == RoutePolicy.Kind.LAN) {
-                    lane.setText(failure.getMessage());
-                    lane.announceForAccessibility(failure.getMessage());
-                    lane.setTextColor(danger);
+                if (!kind.takesValue()) {
+                    ruleHint.setText(failure.getMessage());
+                    ruleHint.announceForAccessibility(failure.getMessage());
+                    ruleHint.setTextColor(danger);
                 } else {
                     value.requestFocus();
                     value.setError(failure.getMessage());
@@ -1815,7 +1859,7 @@ public final class MainActivity extends Activity {
 
     private boolean requestTunnel(Xray.Server server) {
         try {
-            return TunnelService.connect(this, server, policy, cookie);
+            return TunnelService.connect(this, server, store.policy(), cookie);
         } catch (IllegalStateException | SecurityException unavailable) {
             message = "Android не запустил VPN. Повторите попытку.";
             render();
@@ -1866,6 +1910,7 @@ public final class MainActivity extends Activity {
                 if (!old.isEmpty() && list.isEmpty()) throw new LizercoolApi.Failure(0, next.description());
                 stage = SubscriptionCheck.SignInStage.SAVE_SESSION;
                 store.replaceSession(old, candidate);
+                main.post(() -> RoutingCatalogJob.ensureScheduled(getApplicationContext()));
                 if (!old.isEmpty() && !old.equals(candidate)) TunnelService.invalidateSession(old, "Ключ доступа изменён");
                 String saved = candidate;
                 var signedIn = new SubscriptionCheck.Result(next, !list.isEmpty() || next.revoked() ? list : null, false, notice);

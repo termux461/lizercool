@@ -24,8 +24,6 @@ final class Xray {
     static final int MAX_SERVERS = 128;
     static final String TUN_DNS = "10.77.0.2";
     static final String TUN_DNS6 = "fd77::2";
-    private static final String RESOLVER = "1.1.1.1";
-    static final String VPN_DNS = "https://" + RESOLVER + "/dns-query";
 
     record Server(String name, String transport, JSONObject outbound, String fingerprint, String countryCode) {
         String country() {
@@ -389,7 +387,7 @@ final class Xray {
         JSONArray inbounds = new JSONArray().put(tun).put(probeInbound(probePort,
             new JSONArray().put(new JSONObject().put("user", probeUser(0)).put("pass", password))));
         JSONArray outbounds = new JSONArray().put(server.outbound()).put(new JSONObject().put("tag", "direct")
-            .put("protocol", "freedom")).put(dnsOutbound())
+            .put("protocol", "freedom")).put(dnsOutbound(policy.dns))
             .put(new JSONObject().put("tag", "blocked").put("protocol", "blackhole"));
         JSONArray routes = new JSONArray().put(new JSONObject().put("type", "field").put("port", "53")
             .put("inboundTag", new JSONArray().put("tun")).put("outboundTag", "dns-out"))
@@ -400,20 +398,25 @@ final class Xray {
                 .put("outboundTag", "blocked"));
         JSONArray user = policy.xrayRules();
         for (int i = 0; i < user.length(); i++) routes.put(user.get(i));
+        var hosts = new JSONObject(server.hosts().toString());
+        if (!policy.dns.dohHost.equals(policy.dns.address)) {
+            var resolverHost = "full:" + policy.dns.dohHost;
+            if (!hosts.has(resolverHost)) hosts.put(resolverHost, policy.dns.address);
+        }
         return new JSONObject().put("env", new JSONObject().put("xray.tun.fd", Integer.toString(fd)))
             .put("inbounds", inbounds).put("outbounds", outbounds)
             .put("routing", new JSONObject().put("domainStrategy", "AsIs").put("rules", routes))
-            .put("dns", new JSONObject().put("tag", "dns-query").put("hosts", server.hosts())
-                .put("servers", new JSONArray().put(VPN_DNS)))
+            .put("dns", new JSONObject().put("tag", "dns-query").put("hosts", hosts)
+                .put("servers", new JSONArray().put(policy.dns.dohUrl())))
             .put("log", new JSONObject().put("loglevel", "none").put("access", "none").put("error", "none"));
     }
 
-    private static JSONObject dnsOutbound() throws JSONException {
+    private static JSONObject dnsOutbound(RoutePolicy.Dns dns) throws JSONException {
         // A/AAAA use DoH via the internal DNS client. Other types go to the same resolver over TCP inside VLESS.
         var rules = new JSONArray().put(new JSONObject().put("qType", "1,28").put("action", "hijack"))
             .put(new JSONObject().put("action", "direct"));
         return new JSONObject().put("tag", "dns-out").put("protocol", "dns")
-            .put("settings", new JSONObject().put("rewriteNetwork", "tcp").put("rewriteAddress", RESOLVER)
+            .put("settings", new JSONObject().put("rewriteNetwork", "tcp").put("rewriteAddress", dns.address)
                 .put("rewritePort", 53).put("rules", rules))
             .put("streamSettings", new JSONObject().put("sockopt", new JSONObject().put("dialerProxy", "vpn")));
     }
