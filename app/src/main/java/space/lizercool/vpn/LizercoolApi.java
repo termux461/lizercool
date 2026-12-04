@@ -224,7 +224,7 @@ final class LizercoolApi {
             throw new IOException("Не удалось проверить адрес сервиса.");
         }
         HttpURLConnection c = connection(url);
-        configureRequest(c);
+        configureRequest(c, userAgent);
         if (!cookie.isEmpty()) c.setRequestProperty("Cookie", cookie);
         if (payload == null) return c;
         try {
@@ -252,18 +252,18 @@ final class LizercoolApi {
         });
     }
 
-    private void configureRequest(HttpURLConnection c) {
+    private static void configureRequest(HttpURLConnection c, String userAgent) {
         c.setInstanceFollowRedirects(false);
         c.setConnectTimeout(12_000);
         c.setReadTimeout(15_000);
         c.setRequestProperty("User-Agent", userAgent);
     }
 
-    String routingCatalog() throws IOException {
+    static String routingCatalog() throws IOException {
         // Optional public metadata follows Android's current VPN and lockdown policy.
         URL url = new URL(ORIGIN + "/api/routing/v1/catalog");
         HttpURLConnection c = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
-        configureRequest(c);
+        configureRequest(c, "Lizercool (Android)");
         c.setRequestProperty("Accept", "application/json");
         return read(c, false, 65536, true);
     }

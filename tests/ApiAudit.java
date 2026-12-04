@@ -124,11 +124,13 @@ public final class ApiAudit {
         additions.getJSONArray("OZON").put("iplist.example.net");
         remote.put("serviceDomains", additions).put("domains", new org.json.JSONArray().put("general.example.net"));
         long now = 100_000_000L;
+        if (store.catalogDelay(now) != 0) throw new AssertionError("Initial catalog fetch is due immediately");
         store.acceptCatalog(remote.toString(), now);
         var cached = new SessionStore(prefs).policy();
         if (cached.catalog.revision() != 2 || !cached.xrayRules().toString().contains("domain:media.example.net")
                 || !cached.xrayRules().toString().contains("domain:general.example.net")
-                || !store.catalogFresh(now + 1) || store.catalogFresh(now + 86_400_000L)) {
+                || store.catalogDelay(now + 1) != 86_399_999L || store.catalogDelay(now + 86_400_000L) != 0
+                || store.catalogDelay(now - 1) != 0) {
             throw new AssertionError("Restore the accepted catalog and expire the refresh interval");
         }
         var override = cached.withServiceRoute(RoutePolicy.Service.OZON, RoutePolicy.Action.VPN);

@@ -249,9 +249,12 @@ final class SessionStore {
         return RoutePolicy.Catalog.bundled();
     }
 
-    boolean catalogFresh(long now) {
-        long age = now - prefs.getLong("routing_catalog_checked", 0);
-        return age >= 0 && age < 24 * 60 * 60_000L;
+    static final long CATALOG_INTERVAL_MS = 24 * 60 * 60_000L;
+
+    long catalogDelay(long now) {
+        long checked = prefs.getLong("routing_catalog_checked", 0);
+        if (checked <= 0 || now < checked) return 0;
+        return Math.max(0, CATALOG_INTERVAL_MS - (now - checked));
     }
 
     void acceptCatalog(String raw, long now) throws org.json.JSONException {

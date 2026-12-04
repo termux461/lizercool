@@ -80,8 +80,6 @@ public final class MainActivity extends Activity {
     private static final int MOTION_MS = 180;
     private static final long PING_ALL_TIMEOUT_MS = 180_000;
     private static final ExecutorService io = Executors.newSingleThreadExecutor();
-    private static final ExecutorService routingIo = Executors.newSingleThreadExecutor();
-    private static long lastCatalogAttempt = -1;
     private static final ExecutorService updateIo = Executors.newSingleThreadExecutor();
     private static final UpdateSchedule updateSchedule = new UpdateSchedule();
     private static final Handler updateMain = new Handler(Looper.getMainLooper());
@@ -235,24 +233,13 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
-        refreshRoutingCatalog();
+        RoutingCatalogJob.ensureScheduled(this);
         finishVpnPermission();
         TunnelService.recheckExpiry();
         updateObserver = new WeakReference<>(this);
         confirmInstalledUpdate();
         renderUpdateBanner();
         if (updatesEnabled()) checkForUpdate(false);
-    }
-
-    private void refreshRoutingCatalog() {
-        routingIo.execute(() -> {
-            long now = android.os.SystemClock.elapsedRealtime();
-            if (store.catalogFresh(System.currentTimeMillis())
-                    || (lastCatalogAttempt >= 0 && now - lastCatalogAttempt < 15 * 60_000L)) return;
-            lastCatalogAttempt = now;
-            try { store.acceptCatalog(api.routingCatalog(), System.currentTimeMillis()); }
-            catch (Exception unavailable) { /* Keep last accepted rules while offline or before server rollout. */ }
-        });
     }
 
     @Override protected void onPause() {
