@@ -119,16 +119,21 @@ public final class ApiAudit {
         for (var service : RoutePolicy.Service.values()) groups.put(service.name(), new org.json.JSONArray(service.domains));
         groups.getJSONArray("OZON").put("media.example.net");
         var remote = new JSONObject().put("schema", 1).put("revision", 2).put("services", groups);
+        var additions = new JSONObject();
+        for (var service : RoutePolicy.Service.values()) additions.put(service.name(), new org.json.JSONArray());
+        additions.getJSONArray("OZON").put("iplist.example.net");
+        remote.put("serviceDomains", additions).put("domains", new org.json.JSONArray().put("general.example.net"));
         long now = 100_000_000L;
         store.acceptCatalog(remote.toString(), now);
         var cached = new SessionStore(prefs).policy();
         if (cached.catalog.revision() != 2 || !cached.xrayRules().toString().contains("domain:media.example.net")
+                || !cached.xrayRules().toString().contains("domain:general.example.net")
                 || !store.catalogFresh(now + 1) || store.catalogFresh(now + 86_400_000L)) {
             throw new AssertionError("Restore the accepted catalog and expire the refresh interval");
         }
         var override = cached.withServiceRoute(RoutePolicy.Service.OZON, RoutePolicy.Action.VPN);
         var route = override.xrayRules().getJSONObject(1);
-        if (!route.getString("outboundTag").equals("vpn") || !route.getJSONArray("domain").toString().contains("media.example.net")) {
+        if (!route.getString("outboundTag").equals("vpn") || !route.getJSONArray("domain").toString().contains("iplist.example.net")) {
             throw new AssertionError("User override must include remote domains");
         }
         groups.getJSONArray("OZON").put("another.example.net");

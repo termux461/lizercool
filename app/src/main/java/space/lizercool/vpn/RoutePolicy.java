@@ -83,11 +83,11 @@ final class RoutePolicy {
     // V2Fly domain-list-community, tld-ru and service domains outside those zones.
     private static final List<String> RU_ZONES = List.of("moscow", "ru", "su", "tatar",
         "xn--80adxhks", "xn--80asehdb", "xn--80aswg", "xn--c1avg", "xn--d1acj3b", "xn--p1acf", "xn--p1ai");
-    record Catalog(int revision, Map<Service, List<String>> profiles) {
+    record Catalog(int revision, Map<Service, List<String>> profiles, List<String> otherDomains) {
         static Catalog bundled() {
             var profiles = new EnumMap<Service, List<String>>(Service.class);
             for (Service service : Service.values()) profiles.put(service, service.domains);
-            return new Catalog(0, Collections.unmodifiableMap(profiles));
+            return new Catalog(0, Collections.unmodifiableMap(profiles), Collections.emptyList());
         }
 
         static Catalog parse(JSONObject data) throws JSONException {
@@ -102,10 +102,17 @@ final class RoutePolicy {
                 if (hosts.length() < 1 || hosts.length() > 64) throw new JSONException("Invalid profile size");
                 var domains = new ArrayList<String>();
                 for (int i = 0; i < hosts.length(); i++) {
-                    if (!(hosts.get(i) instanceof String host) || !host.equals(domain(Kind.DOMAIN, host))
-                            || !host.matches("[a-z0-9.-]+\\.(?:[a-z]{2,63}|xn--[a-z0-9-]+)")
-                            || owners.put(host, service) != null) throw new JSONException("Invalid catalog domain");
-                    domains.add(host);
+                    domains.add(catalogHost(hosts, i));
+                }
+                if (data.has("serviceDomains")) {
+                    var extraGroups = data.getJSONObject("serviceDomains");
+                    if (extraGroups.length() != Service.values().length) throw new JSONException("Incomplete extended profiles");
+                    var extra = extraGroups.getJSONArray(service.name());
+                    if (extra.length() > 512) throw new JSONException("Oversized service profile");
+                    for (int i = 0; i < extra.length(); i++) domains.add(catalogHost(extra, i));
+                }
+                for (String host : domains) {
+                    if (owners.put(host, service) != null) throw new JSONException("Duplicate service domain");
                 }
                 Collections.sort(domains);
                 profiles.put(service, Collections.unmodifiableList(domains));
@@ -116,11 +123,25 @@ final class RoutePolicy {
                     if (parent != null && parent != owners.get(host)) throw new JSONException("Overlapping service domains");
                 }
             }
-            return new Catalog(revision, Collections.unmodifiableMap(profiles));
+            var other = new java.util.TreeSet<String>();
+            if (data.has("domains")) {
+                var list = data.getJSONArray("domains");
+                if (list.length() > 2048) throw new JSONException("Oversized domain list");
+                for (int i = 0; i < list.length(); i++) other.add(catalogHost(list, i));
+            }
+            return new Catalog(revision, Collections.unmodifiableMap(profiles), Collections.unmodifiableList(new ArrayList<>(other)));
+        }
+
+        private static String catalogHost(JSONArray hosts, int index) throws JSONException {
+            if (!(hosts.get(index) instanceof String host) || !host.equals(domain(Kind.DOMAIN, host))
+                    || !host.matches("[a-z0-9.-]+\\.(?:[a-z]{2,63}|xn--[a-z0-9-]+)")) {
+                throw new JSONException("Invalid catalog domain");
+            }
+            return host;
         }
 
         List<String> russianDomains() {
-            return Stream.concat(RU_ZONES.stream(), profiles.values().stream().flatMap(List::stream)
+            return Stream.concat(RU_ZONES.stream(), Stream.concat(otherDomains.stream(), profiles.values().stream().flatMap(List::stream))
                 .filter(host -> !RU_ZONES.contains(host.substring(host.lastIndexOf('.') + 1))))
                 .distinct().map(host -> "domain:" + host).collect(Collectors.toList());
         }

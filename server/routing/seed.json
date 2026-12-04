@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "revision": 1,
+  "services": {
+    "YANDEX": [
+      "yandex.ru",
+      "ya.ru",
+      "yandex.net",
+      "yastatic.net",
+      "yastat.net",
+      "dzen.ru",
+      "dzeninfra.ru"
+    ],
+    "WILDBERRIES": [
+      "wildberries.ru",
+      "wb.ru",
+      "wb-basket.ru",
+      "wbbasket.ru",
+      "wbstatic.ru",
+      "wbstatic.net",
+      "wbcontent.net"
+    ],
+    "OZON": [
+      "ozon.ru",
+      "ozon.com",
+      "ozon.app",
+      "o3.ru",
+      "o3t.ru",
+      "ozonusercontent.com"
+    ],
+    "RUSTORE": [
+      "rustore.ru",
+      "rustore.team",
+      "rustore.tv"
+    ],
+    "MAX": [
+      "max.ru",
+      "oneme.ru"
+    ],
+    "VK": [
+      "vk.com",
+      "vk.ru",
+      "userapi.com",
+      "cdn-vk.net",
+      "vkuseraudio.net",
+      "vkuservideo.net"
+    ],
+    "AVITO": [
+      "avito.ru",
+      "avito.st"
+    ],
+    "GIS": [
+      "2gis.ru",
+      "2gis.com"
+    ],
+    "GOSUSLUGI": [
+      "gosuslugi.ru"
+    ]
+  }
+}
