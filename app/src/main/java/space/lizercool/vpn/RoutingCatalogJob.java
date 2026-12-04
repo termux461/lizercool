@@ -19,8 +19,8 @@ public final class RoutingCatalogJob extends JobService {
     private static final int SECOND = 4102;
     private static final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
-    private JobParameters active;
-    private Future<?> task;
+    private final java.util.Map<Integer, JobParameters> active = new java.util.HashMap<>();
+    private final java.util.Map<Integer, Future<?>> tasks = new java.util.HashMap<>();
 
     static void ensureScheduled(Context context) {
         var scheduler = context.getSystemService(JobScheduler.class);
@@ -38,39 +38,49 @@ public final class RoutingCatalogJob extends JobService {
     }
 
     @Override public boolean onStartJob(JobParameters params) {
-        active = params;
-        task = io.submit(() -> {
+        int id = params.getJobId();
+        active.put(id, params);
+        tasks.put(id, io.submit(() -> {
             var store = new SessionStore(this);
             boolean success = false;
+            boolean signedOut = false;
             try {
                 if (store.catalogDelay(System.currentTimeMillis()) == 0) {
-                    String raw = LizercoolApi.routingCatalog();
-                    if (Thread.currentThread().isInterrupted()) return;
-                    store.acceptCatalog(raw, System.currentTimeMillis());
+                    var session = store.session();
+                    if (session.unavailable()) throw new java.io.IOException("Session temporarily unavailable");
+                    if (session.cookie().isEmpty()) signedOut = true;
+                    else {
+                        String raw = LizercoolApi.routingCatalog(session.cookie());
+                        if (Thread.currentThread().isInterrupted()) return;
+                        if (store.currentCatalogSession(session.cookie())) store.acceptCatalog(raw, System.currentTimeMillis());
+                    }
                 }
                 success = true;
             } catch (Exception unavailable) {
                 // Android will retry with backoff, leaving the last accepted catalog in use.
             }
             boolean ready = success;
+            boolean idle = signedOut;
             main.post(() -> {
-                if (active != params) return;
-                active = null;
-                task = null;
+                if (active.get(id) != params) return;
+                active.remove(id);
+                tasks.remove(id);
+                if (idle && !store.hasSavedSession()) {
+                    jobFinished(params, false);
+                    return;
+                }
                 int next = params.getJobId() == FIRST ? SECOND : FIRST;
                 boolean scheduled = ready && schedule(this, next, store.catalogDelay(System.currentTimeMillis()));
                 jobFinished(params, !scheduled);
             });
-        });
+        }));
         return true;
     }
 
     @Override public boolean onStopJob(JobParameters params) {
-        if (active != null && active.getJobId() == params.getJobId()) {
-            active = null;
-            task.cancel(true);
-            task = null;
-        }
+        active.remove(params.getJobId());
+        Future<?> task = tasks.remove(params.getJobId());
+        if (task != null) task.cancel(true);
         return true;
     }
 }

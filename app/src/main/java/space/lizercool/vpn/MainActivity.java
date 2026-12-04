@@ -183,6 +183,7 @@ public final class MainActivity extends Activity {
                 if (isDestroyed()) return;
                 storageUnavailable = saved.unavailable();
                 cookie = saved.cookie();
+                if (!cookie.isEmpty()) RoutingCatalogJob.ensureScheduled(this);
                 busy = false;
                 syncCatalog();
                 render();
@@ -233,7 +234,6 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
-        RoutingCatalogJob.ensureScheduled(this);
         finishVpnPermission();
         TunnelService.recheckExpiry();
         updateObserver = new WeakReference<>(this);
@@ -1910,6 +1910,7 @@ public final class MainActivity extends Activity {
                 if (!old.isEmpty() && list.isEmpty()) throw new LizercoolApi.Failure(0, next.description());
                 stage = SubscriptionCheck.SignInStage.SAVE_SESSION;
                 store.replaceSession(old, candidate);
+                main.post(() -> RoutingCatalogJob.ensureScheduled(getApplicationContext()));
                 if (!old.isEmpty() && !old.equals(candidate)) TunnelService.invalidateSession(old, "Ключ доступа изменён");
                 String saved = candidate;
                 var signedIn = new SubscriptionCheck.Result(next, !list.isEmpty() || next.revoked() ? list : null, false, notice);

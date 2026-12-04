@@ -259,11 +259,14 @@ final class LizercoolApi {
         c.setRequestProperty("User-Agent", userAgent);
     }
 
-    static String routingCatalog() throws IOException {
-        // Optional public metadata follows Android's current VPN and lockdown policy.
+    static String routingCatalog(String cookie) throws IOException {
+        if (!validSessionCookie(cookie)) throw new SessionExpired();
         URL url = new URL(ORIGIN + "/api/routing/v1/catalog");
         HttpURLConnection c = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
         configureRequest(c, "Lizercool (Android)");
+        c.setUseCaches(false);
+        c.setRequestProperty("Cache-Control", "no-cache, no-store");
+        c.setRequestProperty("Cookie", cookie);
         c.setRequestProperty("Accept", "application/json");
         return read(c, false, 65536, true);
     }
