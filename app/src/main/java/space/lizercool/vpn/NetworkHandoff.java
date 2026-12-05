@@ -40,7 +40,8 @@ final class NetworkHandoff<N> {
     Path<N> running() { return running; }
 
     void networkValidated(N network) {
-        failed.keySet().removeIf(path -> path.network.equals(network));
+        failed.replaceAll((path, retry) -> path.network.equals(network)
+            ? new Retry(retry.failures, retry.dnsOffset, 0, retry.promotionUntil) : retry);
     }
 
     Decision<N> decide(List<Candidate<N>> candidates, long now) {

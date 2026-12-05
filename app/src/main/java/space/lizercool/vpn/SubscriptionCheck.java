@@ -136,13 +136,25 @@ final class SubscriptionCheck {
         });
     }
 
+    // Only the serial lookup executor accesses this one-entry, process-local cache.
+    private record VerifiedList(String session, String source, String fingerprint, String target, String etag,
+                                List<Xray.Server> servers) {}
+    private static VerifiedList lastList;
+
     private static Result fetch(LizercoolApi api, String session, String retainFingerprint) {
         try {
+            VerifiedList cached = lastList;
+            lastList = null;
             var account = api.me(session);
             if (!account.active()) return new Result(account, account.revoked() ? Collections.emptyList() : null,
                 false, account.revoked() ? "" : "Сайт не подтвердил статус подписки.");
             try {
-                var servers = Xray.parseServers(api.subscription(account), retainFingerprint);
+                boolean matches = cached != null && cached.session.equals(session)
+                    && cached.source.equals(account.subscriptionUrl()) && cached.fingerprint.equals(retainFingerprint);
+                var response = api.subscription(account, matches ? cached.target : "", matches ? cached.etag : "");
+                var servers = response.body() == null ? cached.servers : Xray.parseServers(response.body(), retainFingerprint);
+                if (!response.etag().isEmpty()) lastList = new VerifiedList(session, account.subscriptionUrl(),
+                    retainFingerprint, response.target(), response.etag(), servers);
                 return new Result(account, servers, false, "");
             } catch (Exception | LinkageError failure) {
                 boolean revoked = failure instanceof LizercoolApi.SubscriptionDenied ||

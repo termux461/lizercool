@@ -17,6 +17,16 @@ public final class TunnelDnsAudit {
             var packet = new DatagramPacket(new byte[512], 512);
             server.receive(packet);
             byte[] question = Arrays.copyOf(packet.getData(), packet.getLength());
+            byte[] denied = question.clone();
+            denied[2] = (byte) 0x81;
+            denied[3] = 3;
+            server.send(new DatagramPacket(denied, denied.length, packet.getSocketAddress()));
+            packet.setLength(packet.getData().length);
+            server.receive(packet);
+            byte[] fallback = Arrays.copyOf(packet.getData(), packet.getLength());
+            if (Arrays.equals(Arrays.copyOfRange(question, 12, question.length),
+                    Arrays.copyOfRange(fallback, 12, fallback.length))) throw new AssertionError("Expected another DNS name");
+            question = fallback;
             byte[] record = {(byte) 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, (byte) 192, 0, 2, 1};
             byte[] answer = Arrays.copyOf(question, question.length + record.length);
             System.arraycopy(record, 0, answer, question.length, record.length);

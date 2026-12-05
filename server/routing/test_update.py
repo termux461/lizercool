@@ -35,6 +35,13 @@ class CatalogTest(unittest.TestCase):
             output.unlink()
             refresh()
             self.assertEqual(output.read_bytes(), previous)
+            output.write_bytes(b"{")
+            refresh()
+            self.assertEqual(output.read_bytes(), previous)
+            source["new.portal"] = ["fixture.ru"] * len(source["new.portal"])
+            with self.assertRaisesRegex(ValueError, "coverage shrank"):
+                refresh()
+            self.assertEqual(output.read_bytes(), previous)
             for portal in list(source):
                 if portal.startswith("fixture-"):
                     del source[portal]

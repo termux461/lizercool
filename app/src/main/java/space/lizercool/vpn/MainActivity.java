@@ -981,7 +981,6 @@ public final class MainActivity extends Activity {
             }
             return;
         }
-        if (!manual && !restoreCached && updatePhase != UpdatePhase.IDLE && updatePhase != UpdatePhase.AVAILABLE) return;
         updateMain.removeCallbacks(retryUpdate);
         updateBusy = true;
         if (manual) {
@@ -1166,6 +1165,10 @@ public final class MainActivity extends Activity {
                 updateMain.post(() -> {
                     updateBusy = false;
                     updatePhase = UpdatePhase.DOWNLOAD_ERROR;
+                    long elapsed = SystemClock.elapsedRealtime();
+                    updateSchedule.failed(elapsed);
+                    updateMain.removeCallbacks(retryUpdate);
+                    updateMain.postDelayed(retryUpdate, updateSchedule.retryDelay(elapsed));
                     updateDismissed = false;
                     updateStatus = "Проверьте соединение и повторите. Android установит только APK с подписью текущей версии.";
                     refreshUpdateView();
@@ -2052,13 +2055,19 @@ public final class MainActivity extends Activity {
             if (cleared) {
                 TunnelService.invalidateSession(saved, "Выполнен выход из аккаунта");
             }
+            boolean revoked = false;
+            if (cleared) {
+                try { api.logout(saved); revoked = true; }
+                catch (Exception unavailable) { /* Local credentials have already been cleared. */ }
+            }
+            boolean remoteConfirmed = revoked;
             runOnUiThread(() -> {
                 if (isDestroyed() || !cookie.equals(saved)) return;
                 busy = false;
                 if (cleared) {
                     clearAccount();
                     page = "home";
-                    message = "";
+                    message = remoteConfirmed ? "" : "Вы вышли на устройстве. Сервер не подтвердил завершение сессии.";
                     render();
                 } else {
                     message = "Не удалось удалить сохранённую сессию. Повторите выход.";
@@ -2066,7 +2075,6 @@ public final class MainActivity extends Activity {
                     scheduleSubscriptionRefresh();
                 }
             });
-            if (cleared) try { api.logout(saved); } catch (Exception ignored) { }
         });
     }
 

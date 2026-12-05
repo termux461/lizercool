@@ -119,6 +119,7 @@ public final class NetworkHandoffAudit {
         expect(handoff.decide(both, 10), START, CELL, 0);
         handoff.connected(CELL);
         expect(handoff.decide(both, 20), DEFER, WIFI, 29_990);
+        handoff.networkValidated(WIFI.network());
         handoff.starting(CELL); // Apply a new policy on the working mobile path.
         expect(handoff.decide(both, 5_010), DEFER, WIFI, 25_000);
         expect(handoff.decide(both, 30_010), DEFER, WIFI, 2_000);

@@ -186,7 +186,13 @@ final class LizercoolApi {
         if (!cookie.isEmpty()) read(request(new URL(ORIGIN + "/api/logout"), cookie, new JSONObject()), false);
     }
 
+    record SubscriptionResponse(String target, String etag, String body) {}
+
     String subscription(Account account) throws IOException {
+        return subscription(account, "", "").body();
+    }
+
+    SubscriptionResponse subscription(Account account, String cachedTarget, String etag) throws IOException {
         if (!account.active()) throw new IOException(account.description());
         String device;
         try { device = hwid.get(); }
@@ -201,6 +207,9 @@ final class LizercoolApi {
                 c.setRequestProperty("x-device-os", "Android");
                 c.setRequestProperty("x-ver-os", Build.VERSION.RELEASE);
                 c.setRequestProperty("x-device-model", Build.MODEL);
+                String address = target.toExternalForm();
+                boolean conditional = address.equals(cachedTarget) && !etag.isEmpty();
+                if (conditional) c.setRequestProperty("If-None-Match", etag);
                 int status = c.getResponseCode();
                 checkSubscriptionAccess(status, c::getHeaderField);
                 if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
@@ -213,7 +222,9 @@ final class LizercoolApi {
                     target = next;
                     continue;
                 }
-                return read(c, true);
+                if (status == 304 && conditional) return new SubscriptionResponse(address, etag, null);
+                String validator = c.getHeaderField("ETag");
+                return new SubscriptionResponse(address, validator == null ? "" : validator, read(c, true));
             } finally { c.disconnect(); }
         }
         throw new IOException("Слишком много перенаправлений подписки.");

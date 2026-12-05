@@ -6,11 +6,27 @@ import java.net.DatagramSocket;
 import java.util.concurrent.ThreadLocalRandom;
 
 final class TunnelDnsProbe {
-    // Single recursive IN A question for example.com, sent to the VPN's DNS listener.
+    private static final byte[] PRIMARY = {7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0};
+    private static final byte[] FALLBACK = {4, 'i', 'a', 'n', 'a', 3, 'o', 'r', 'g', 0};
     static boolean query(DatagramSocket socket) throws IOException {
+        try {
+            if (query(socket, PRIMARY)) return true;
+        } catch (java.net.SocketTimeoutException firstTimeout) {
+            // An independent name can still resolve through the same listener.
+        }
+        return query(socket, FALLBACK);
+    }
+
+    private static boolean query(DatagramSocket socket, byte[] name) throws IOException {
         int id = ThreadLocalRandom.current().nextInt(65536);
-        byte[] question = {(byte) (id >>> 8), (byte) id, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
-            7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1};
+        byte[] question = new byte[12 + name.length + 4];
+        question[0] = (byte) (id >>> 8);
+        question[1] = (byte) id;
+        question[2] = 1;
+        question[5] = 1;
+        System.arraycopy(name, 0, question, 12, name.length);
+        question[question.length - 3] = 1;
+        question[question.length - 1] = 1;
         socket.setSoTimeout(3000);
         socket.send(new DatagramPacket(question, question.length));
         byte[] answer = new byte[512];

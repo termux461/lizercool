@@ -93,14 +93,21 @@ def atomic_json(path, value):
             Path(temp.name).unlink(missing_ok=True)
 
 
-def update(output, revision_floor=0):
+def update(output, revision_floor=0, allow_route_removal=False):
     seed = read_json(Path(__file__).with_name("seed.json"))["services"]
     state_path = output.with_suffix(".state.json")
     with output.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = read_json(state_path)
-        previous = read_json(output)
         saved = state.get("catalog", {})
+        try:
+            previous = read_json(output)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if not (saved.get("schema") == 1 and isinstance(saved.get("revision"), int)
+                    and saved["revision"] > 0 and isinstance(saved.get("domains"), list)
+                    and isinstance(saved.get("serviceDomains"), dict) and saved.get("services") == seed):
+                raise
+            previous = {}
         if saved.get("revision", 0) > previous.get("revision", 0):
             previous = saved
             atomic_json(output, previous)
@@ -116,6 +123,15 @@ def update(output, revision_floor=0):
         if (portals < MIN_PORTALS or portals * 4 < state.get("portals", 0) * 3
                 or entries * 4 < state.get("entries", 0) * 3):
             raise ValueError("IPList feed shrank unexpectedly")
+
+        if previous and not allow_route_removal:
+            groups = {"domains": catalog["domains"], **catalog["serviceDomains"]}
+            old_groups = {"domains": previous["domains"], **previous["serviceDomains"]}
+            for group, old in old_groups.items():
+                roots = set(groups.get(group, [])) | set(seed.get(group, []))
+                retained = sum(not roots.isdisjoint(suffixes(host)) for host in old)
+                if old and retained * 4 < len(old) * 3:
+                    raise ValueError("Published routing coverage shrank: " + group)
 
         revision = previous.get("revision", 0)
         unchanged = revision > revision_floor and all(previous.get(k) == v for k, v in catalog.items())
@@ -139,5 +155,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--revision-floor", type=int, default=0, help="Last published revision if restoring without backups")
+    parser.add_argument("--allow-route-removal", action="store_true", help="Approve a reviewed reduction of published routes")
     args = parser.parse_args()
-    update(args.output, args.revision_floor)
+    update(args.output, args.revision_floor, args.allow_route_removal)
