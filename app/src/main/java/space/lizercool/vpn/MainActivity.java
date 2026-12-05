@@ -627,8 +627,6 @@ public final class MainActivity extends Activity {
         };
         boolean canStart = state == TunnelService.State.OFF || state == TunnelService.State.FAILED && TunnelService.activeServer == null
             || state == TunnelService.State.BLOCKED && !retrying;
-        String action = canStart ? state == TunnelService.State.OFF ? "Подключить" : "Повторить"
-            : state == TunnelService.State.STOPPING ? "Отключаем…" : disconnectLabel();
         Glyph glyph = switch (state) {
             case CONNECTED -> Glyph.CHECK;
             case FAILED, BLOCKED -> Glyph.ALERT;
@@ -642,14 +640,16 @@ public final class MainActivity extends Activity {
         var power = column();
         power.setGravity(Gravity.CENTER_HORIZONTAL);
         power.setPadding(dp(14), dp(4), dp(14), dp(10));
-        boolean enabled = !awaitingVpnPermission && state != TunnelService.State.STOPPING;
-        if (enabled) clickable(power, canStart ? this::connect : this::disconnect);
-        power.setEnabled(enabled);
-        power.setContentDescription(action);
         power.addView(powerGlyph(glyph, state, moving || retrying), new LinearLayout.LayoutParams(dp(128), dp(128)));
-        TextView actionText = text(action, 16, canStart ? accent : muted, true);
-        actionText.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        power.addView(actionText);
+        if (canStart) {
+            String action = state == TunnelService.State.OFF ? "Подключить" : "Повторить";
+            if (!awaitingVpnPermission) clickable(power, this::connect);
+            power.setEnabled(!awaitingVpnPermission);
+            power.setContentDescription(action);
+            TextView actionText = text(action, 16, accent, true);
+            actionText.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            power.addView(actionText);
+        }
         panel.addView(power, new LinearLayout.LayoutParams(-1, -2));
         TextView status = text(heading, 25, statusColor, true);
         status.setGravity(Gravity.CENTER);
@@ -658,9 +658,6 @@ public final class MainActivity extends Activity {
         TextView subtitle = text(detail, 14, muted, false);
         subtitle.setGravity(Gravity.CENTER);
         add(panel, subtitle, 5);
-        if (canStart && state == TunnelService.State.BLOCKED) {
-            add(panel, button(disconnectLabel(), card, accent, this::disconnect), 10);
-        }
         add(body, panel, 12);
 
         Xray.Server server = servers.isEmpty() ? null : servers.get(selected);
@@ -1228,6 +1225,11 @@ public final class MainActivity extends Activity {
 
     private void buildSettings() {
         title("Настройки", "");
+        if (tunnelActive() && !TunnelService.systemAlwaysOn()) {
+            Button disconnect = button("Отключить VPN", card, accent, this::disconnect);
+            disconnect.setEnabled(!TunnelService.stopQueued());
+            add(body, disconnect, 12);
+        }
         settingsEntry("Подписка", store.autoRefreshSubscription() ? "Автообновление включено" : "Автообновление выключено",
             "subscription");
         settingsEntry("Пинг", store.pingEndpoint().label, "ping");

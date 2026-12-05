@@ -27,6 +27,7 @@ import org.json.JSONObject;
 
 final class SessionStore {
     private static final String ALIAS = "lizercool.session.v1";
+    private static final String ROUTING_CATALOG_AUTH_REQUIRED = "routing_catalog_auth_required";
     private static final Object SESSION_LOCK = new Object();
     private static final Object PROTECTION_LOCK = new Object();
     private static final Object DEVICE_LOCK = new Object();
@@ -78,9 +79,11 @@ final class SessionStore {
         String selected = prefs.getString("selectedServer", null);
         String expiry = prefs.getString("subscriptionExpiresAt", null);
         long refreshedAt = prefs.getLong("subscriptionRefreshedAt", 0);
-        if (!withoutSubscriptionDates(prefs.edit().putString("session", sealed).remove("selectedServer")).commit()) {
+        boolean catalogAuthRequired = routingCatalogAuthRequired();
+        if (!withoutSubscriptionDates(prefs.edit().putString("session", sealed).remove("selectedServer")
+                .remove(ROUTING_CATALOG_AUTH_REQUIRED)).commit()) {
             prefs.edit().putString("session", previous).putString("selectedServer", selected)
-                .putString("subscriptionExpiresAt", expiry).putLong("subscriptionRefreshedAt", refreshedAt).apply();
+                .putString("subscriptionExpiresAt", expiry).putLong("subscriptionRefreshedAt", refreshedAt).putBoolean(ROUTING_CATALOG_AUTH_REQUIRED, catalogAuthRequired).apply();
             throw new GeneralSecurityException("Unable to persist session");
         }
         latest = new SessionCatalog(cookie, SubscriptionCheck.Catalog.EMPTY);
@@ -255,6 +258,26 @@ final class SessionStore {
         long checked = prefs.getLong("routing_catalog_checked", 0);
         if (checked <= 0 || now < checked) return 0;
         return Math.max(0, CATALOG_INTERVAL_MS - (now - checked));
+    }
+
+    boolean routingCatalogAuthRequired() {
+        return prefs.getBoolean(ROUTING_CATALOG_AUTH_REQUIRED, false);
+    }
+
+    boolean routingCatalogCanResume() {
+        return latest != null && !routingCatalogAuthRequired();
+    }
+
+    void rejectRoutingCatalogSession(String cookie) {
+        synchronized (SESSION_LOCK) {
+            if (currentCatalogSession(cookie)) prefs.edit().putBoolean(ROUTING_CATALOG_AUTH_REQUIRED, true).apply();
+        }
+    }
+
+    void acceptCatalogForSession(String cookie, String raw, long now) throws org.json.JSONException {
+        synchronized (SESSION_LOCK) {
+            if (currentCatalogSession(cookie)) acceptCatalog(raw, now);
+        }
     }
 
     void acceptCatalog(String raw, long now) throws org.json.JSONException {
