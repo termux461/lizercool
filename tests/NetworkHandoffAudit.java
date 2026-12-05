@@ -18,6 +18,8 @@ public final class NetworkHandoffAudit {
         fallbackAndRetryPrimary();
         lostPathWhileAlternateCoolsDown();
         bootstrapResolverFallback();
+        transientWifiDuringMobileStartup();
+        cellularRequestTimeouts();
         System.out.println("Network handoff audit passed for Wi-Fi, cellular, outages, retries and cancellation.");
     }
 
@@ -82,17 +84,17 @@ public final class NetworkHandoffAudit {
         for (long delay : new long[]{1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000}) {
             handoff.starting(CELL);
             expect(handoff.decide(cell, now), KEEP, CELL, 0);
-            if (handoff.failed(CELL, now) != delay) throw new AssertionError("Incorrect backoff");
+            if (handoff.failed(CELL, false, now) != delay) throw new AssertionError("Incorrect backoff");
             expect(handoff.decide(cell, now), DEFER, CELL, delay);
             expect(handoff.decide(cell, now + delay - 1), DEFER, CELL, 1);
             now += delay;
             expect(handoff.decide(cell, now), START, CELL, 0);
         }
-        handoff.failed(CELL, now);
+        handoff.failed(CELL, false, now);
         expect(handoff.decide(List.of(link(NEW_CELL_DNS, true)), now), START, NEW_CELL_DNS, 0);
         expect(handoff.decide(List.of(), now), WAIT, null, 0);
         expect(handoff.decide(cell, now), START, CELL, 0);
-        handoff.failed(CELL, now);
+        handoff.failed(CELL, false, now);
         handoff.stop();
         expect(handoff.decide(cell, now + 60_000), IDLE, null, 0);
         handoff.begin();
@@ -103,7 +105,7 @@ public final class NetworkHandoffAudit {
         var handoff = new NetworkHandoff<String>();
         handoff.begin();
         expect(handoff.decide(List.of(link(WIFI, false)), 0), START, WIFI, 0);
-        handoff.failed(WIFI, 10);
+        handoff.failed(WIFI, true, 10);
         handoff.networkValidated(CELL.network());
         expect(handoff.decide(List.of(link(WIFI, false)), 20), DEFER, WIFI, 990);
         handoff.networkValidated(WIFI.network());
@@ -115,7 +117,7 @@ public final class NetworkHandoffAudit {
         var both = List.of(link(WIFI, true), link(CELL, true));
         handoff.begin();
         expect(handoff.decide(both, 0), START, WIFI, 0);
-        handoff.failed(WIFI, 10);
+        handoff.failed(WIFI, true, 10);
         expect(handoff.decide(both, 10), START, CELL, 0);
         handoff.connected(CELL);
         expect(handoff.decide(both, 20), DEFER, WIFI, 29_990);
@@ -124,7 +126,7 @@ public final class NetworkHandoffAudit {
         expect(handoff.decide(both, 5_010), DEFER, WIFI, 25_000);
         expect(handoff.decide(both, 30_010), DEFER, WIFI, 2_000);
         expect(handoff.decide(both, 32_010), START, WIFI, 0);
-        long delay = handoff.failed(WIFI, 32_100);
+        long delay = handoff.failed(WIFI, true, 32_100);
         if (delay != 2000) throw new AssertionError("Mobile success must preserve Wi-Fi backoff");
         expect(handoff.decide(both, 32_100), START, CELL, 0);
         handoff.connected(CELL);
@@ -143,7 +145,7 @@ public final class NetworkHandoffAudit {
         var handoff = new NetworkHandoff<String>();
         var cell = link(CELL, true);
         handoff.begin();
-        handoff.failed(CELL, 0);
+        handoff.failed(CELL, false, 0);
         expect(handoff.decide(List.of(link(WIFI, true), cell), 100), START, WIFI, 0);
         handoff.connected(WIFI);
         expect(handoff.decide(List.of(cell), 200), DEFER, CELL, 800);
@@ -151,16 +153,43 @@ public final class NetworkHandoffAudit {
         expect(handoff.decide(List.of(cell), 1_000), START, CELL, 0);
     }
 
+    private static void transientWifiDuringMobileStartup() {
+        var handoff = new NetworkHandoff<String>();
+        var mobile = link(CELL, true);
+        var returned = path("new-android-network", "192.168.1.1:53");
+        var wifi = new NetworkHandoff.Candidate<>(returned, true, true);
+        handoff.begin();
+        handoff.failed(WIFI, true, 0);
+        handoff.starting(CELL);
+        expect(handoff.decide(List.of(link(WIFI, true), mobile), 3_001), DEFER, WIFI, 26_999);
+        expect(handoff.decide(List.of(mobile), 4_000), KEEP, CELL, 0);
+        handoff.connected(CELL);
+        expect(handoff.decide(List.of(wifi, mobile), 5_000), DEFER, returned, 25_000);
+        expect(handoff.decide(List.of(wifi), 6_000), START, returned, 0);
+    }
+
+    private static void cellularRequestTimeouts() {
+        var retry = new CellularRetry();
+        long now = 15_000;
+        for (long delay : new long[]{5_000, 10_000, 20_000, 40_000, 60_000, 60_000}) {
+            retry.failed(now);
+            if (retry.delay(now) != delay) throw new AssertionError("Wrong cellular retry delay");
+            now += delay + 15_000;
+        }
+        retry.reset();
+        if (retry.delay(now) != 1_200) throw new AssertionError("New connection retained backoff");
+    }
+
     private static void bootstrapResolverFallback() {
         var handoff = new NetworkHandoff<String>();
         var path = new NetworkHandoff.Path<>("wifi", List.of("192.0.2.1:53", "192.0.2.2:53"), "wifi0", Set.of(), Set.of());
         handoff.begin();
         if (handoff.dnsOffset(path) != 0) throw new AssertionError("Start with the network's primary resolver");
-        handoff.failed(path, 0);
+        handoff.failed(path, true, 0);
         if (handoff.dnsOffset(path) != 1) throw new AssertionError("Try the backup after a failed attempt");
-        handoff.failed(path, 1_000);
+        handoff.failed(path, true, 1_000);
         if (handoff.dnsOffset(path) != 0) throw new AssertionError("Wrap after the last resolver");
-        handoff.failed(path, 3_000);
+        handoff.failed(path, true, 3_000);
         handoff.connected(path);
         if (handoff.dnsOffset(path) != 0) throw new AssertionError("Clear failure history after success");
     }

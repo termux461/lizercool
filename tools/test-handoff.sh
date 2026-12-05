@@ -5,6 +5,7 @@ android_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 javac --release 17 -d "$work" \
+  "$android_dir/app/src/main/java/space/lizercool/vpn/CellularRetry.java" \
   "$android_dir/app/src/main/java/space/lizercool/vpn/NetworkHandoff.java" \
   "$android_dir/app/src/main/java/space/lizercool/vpn/TunnelDnsProbe.java" \
   "$android_dir/tests/TunnelDnsAudit.java" \

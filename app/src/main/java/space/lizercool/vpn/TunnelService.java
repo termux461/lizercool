@@ -212,7 +212,7 @@ public final class TunnelService extends VpnService {
     private ScheduledFuture<?> retry;
     private ScheduledFuture<?> cellularDelay;
     private ConnectivityManager.NetworkCallback cellular;
-    private boolean cellularRequested;
+    private final CellularRetry cellularRetry = new CellularRetry();
     private volatile Request current;
     private ParcelFileDescriptor tun;
     private ConnectivityManager networkManager;
@@ -377,7 +377,6 @@ public final class TunnelService extends VpnService {
             current = connect;
             reconnecting = replacing;
             activeServer = connect.server;
-            if (cellular == null && cellularDelay == null) cellularRequested = false;
             publishConnecting("Проверяем подписку и выбранный сервер");
             reconcile();
         } else if (CHECK_EXPIRY.equals(action)) {
@@ -665,8 +664,7 @@ public final class TunnelService extends VpnService {
                     || (Build.VERSION.SDK_INT >= 28 && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED))) {
                 continue;
             }
-            boolean preferred = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+            boolean preferred = isPreferred(caps);
             var addresses = properties.getLinkAddresses().stream()
                 .map(LinkAddress::toString).collect(Collectors.toSet());
             if (addresses.isEmpty()) continue;
@@ -702,10 +700,10 @@ public final class TunnelService extends VpnService {
             candidate.preferred() && candidate.validated() && candidate.path().equals(running));
         if (preferredRunning) {
             releaseCellular();
-        } else if (!cellularRequested && cellularDelay == null && current != null
+        } else if (cellular == null && cellularDelay == null && current != null
                 && (authorized || candidates.isEmpty())) {
             // Android normally brings mobile up itself. Only request it after a short grace period.
-            cellularDelay = schedule(this::requestCellular, 1_200);
+            cellularDelay = schedule(this::requestCellular, cellularRetry.delay(SystemClock.elapsedRealtime()));
         }
     }
 
@@ -727,12 +725,13 @@ public final class TunnelService extends VpnService {
 
     private void requestCellular() {
         cellularDelay = null;
-        if (disposed || current == null || cellularRequested) return;
-        cellularRequested = true;
+        if (disposed || current == null || stopQueued || cellular != null) return;
         var callback = new ConnectivityManager.NetworkCallback() {
             @Override public void onUnavailable() {
                 execute(() -> {
-                    if (cellular == this) cellular = null;
+                    if (cellular != this) return;
+                    cellular = null;
+                    retryCellular();
                 });
             }
         };
@@ -743,15 +742,20 @@ public final class TunnelService extends VpnService {
                 .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR).build(), callback, 15_000);
             cellular = callback;
         } catch (RuntimeException unavailable) {
-            // Passive network callbacks still recover the tunnel if the OS rejects the request.
             VpnLog.add(VpnLog.Event.CELLULAR_REQUEST_FAILED);
+            retryCellular();
         }
+    }
+
+    private void retryCellular() {
+        cellularRetry.failed(SystemClock.elapsedRealtime());
+        reconcile();
     }
 
     private void releaseCellular() {
         cancel(cellularDelay);
         cellularDelay = null;
-        cellularRequested = false;
+        cellularRetry.reset();
         var callback = cellular;
         cellular = null;
         if (callback != null) {
@@ -973,11 +977,16 @@ public final class TunnelService extends VpnService {
         }
     }
 
+    private static boolean isPreferred(NetworkCapabilities caps) {
+        return caps != null && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET));
+    }
+
     private void retryCore(NetworkHandoff.Path<Network> path, String reason) {
         VpnLog.add(VpnLog.Event.RETRY);
-        handoff.failed(path, SystemClock.elapsedRealtime());
         reconnecting = true;
         PhysicalLink link = links.get(path.network());
+        handoff.failed(path, link != null && isPreferred(link.capabilities), SystemClock.elapsedRealtime());
         if (NODE_UNAVAILABLE.equals(reason) && (link == null || link.capabilities == null
                 || !link.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))) {
             reason = "Интернет недоступен на текущей сети · повторим подключение";
