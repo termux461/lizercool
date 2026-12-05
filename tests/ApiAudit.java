@@ -121,21 +121,23 @@ public final class ApiAudit {
         var remote = new JSONObject().put("schema", 1).put("revision", 2).put("services", groups);
         var additions = new JSONObject();
         for (var service : RoutePolicy.Service.values()) additions.put(service.name(), new org.json.JSONArray());
-        additions.getJSONArray("OZON").put("iplist.example.net");
-        remote.put("serviceDomains", additions).put("domains", new org.json.JSONArray().put("general.example.net"));
+        additions.getJSONArray("OZON").put("ozon.market").put("grs.dbankcloud.com");
+        remote.put("serviceDomains", additions).put("domains", new org.json.JSONArray().put("images.habrastorage.org").put("app.adjust.com"));
         long now = 100_000_000L;
         if (store.catalogDelay(now) != 0) throw new AssertionError("Initial catalog fetch is due immediately");
         store.acceptCatalog(remote.toString(), now);
         var cached = new SessionStore(prefs).policy();
-        if (cached.catalog.revision() != 2 || !cached.xrayRules().toString().contains("domain:media.example.net")
-                || !cached.xrayRules().toString().contains("domain:general.example.net")
+        if (cached.catalog.revision() != 2 || !cached.xrayRules().toString().contains("domain:images.habrastorage.org")
+                || cached.xrayRules().toString().contains("domain:media.example.net")
+                || cached.xrayRules().toString().contains("domain:grs.dbankcloud.com")
+                || cached.xrayRules().toString().contains("domain:app.adjust.com")
                 || store.catalogDelay(now + 1) != 86_399_999L || store.catalogDelay(now + 86_400_000L) != 0
                 || store.catalogDelay(now - 1) != 0) {
             throw new AssertionError("Restore the accepted catalog and expire the refresh interval");
         }
         var override = cached.withServiceRoute(RoutePolicy.Service.OZON, RoutePolicy.Action.VPN);
         var route = override.xrayRules().getJSONObject(1);
-        if (!route.getString("outboundTag").equals("vpn") || !route.getJSONArray("domain").toString().contains("iplist.example.net")) {
+        if (!route.getString("outboundTag").equals("vpn") || !route.getJSONArray("domain").toString().contains("domain:ozon.market")) {
             throw new AssertionError("User override must include remote domains");
         }
         groups.getJSONArray("OZON").put("another.example.net");

@@ -11,8 +11,9 @@ from server.routing import update
 class CatalogTest(unittest.TestCase):
     def test_refresh(self):
         source = {portal: [portal] for portal in update.PRIMARY.values()}
-        source.update({"yandex@cdn": ["sub.example.net:443", "example.net"],
-                       "new.portal": ["test.example.org", "example.org"]})
+        source.update({f"fixture-{i}.ru": [f"fixture-{i}.ru"] for i in range(75)})
+        source.update({"yandex@cdn": ["static.yandex.com:443", "yandex.com", "app.adjust.com"],
+                       "new.portal": ["images.habrastorage.org", "habrastorage.org", "grs.dbankcloud.com"]})
 
         def refresh():
             with patch.object(update, "urlopen", return_value=io.BytesIO(json.dumps(source).encode())):
@@ -23,18 +24,36 @@ class CatalogTest(unittest.TestCase):
             refresh()
             original = output.read_bytes()
             catalog = json.loads(original)
-            self.assertEqual(catalog["serviceDomains"]["YANDEX"], ["example.net"])
-            self.assertEqual(catalog["domains"], ["example.org"])
+            self.assertEqual(catalog["serviceDomains"]["YANDEX"], ["yandex.com"])
+            self.assertEqual(catalog["domains"], ["habrastorage.org"])
             refresh()
             self.assertEqual(output.read_bytes(), original)
-            source["new.portal"].append("other.example.org.uk")
+            source["new.portal"].append("habr.com")
             refresh()
             self.assertEqual(json.loads(output.read_bytes())["revision"], catalog["revision"] + 1)
             previous = output.read_bytes()
+            output.unlink()
+            refresh()
+            self.assertEqual(output.read_bytes(), previous)
+            for portal in list(source):
+                if portal.startswith("fixture-"):
+                    del source[portal]
+            with self.assertRaisesRegex(ValueError, "shrank"):
+                refresh()
+            self.assertEqual(output.read_bytes(), previous)
             del source["ozon.ru"]
             with self.assertRaises(ValueError):
                 refresh()
             self.assertEqual(output.read_bytes(), previous)
+
+    def test_revision_floor(self):
+        source = {portal: [portal] for portal in update.PRIMARY.values()}
+        source.update({f"fixture-{i}.ru": [f"fixture-{i}.ru"] for i in range(75)})
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "catalog.json"
+            with patch.object(update, "urlopen", return_value=io.BytesIO(json.dumps(source).encode())):
+                update.update(output, revision_floor=90)
+            self.assertEqual(json.loads(output.read_bytes())["revision"], 91)
 
 
 if __name__ == "__main__":

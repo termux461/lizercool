@@ -83,6 +83,14 @@ final class RoutePolicy {
     // V2Fly domain-list-community, tld-ru and service domains outside those zones.
     private static final List<String> RU_ZONES = List.of("moscow", "ru", "su", "tatar",
         "xn--80adxhks", "xn--80asehdb", "xn--80aswg", "xn--c1avg", "xn--d1acj3b", "xn--p1acf", "xn--p1ai");
+    // Only reviewed roots outside the built-in Russian zones may enter the shared direct rule.
+    private static final List<String> APPROVED_GENERAL_ROOTS = List.of(
+        "api.cdek.shopping", "detmir.st", "habr.com", "habrastorage.org", "onepricecoffee.com", "x5static.net");
+
+    private static boolean underRoot(String host, String root) {
+        return host.equals(root) || host.endsWith("." + root);
+    }
+
     record Catalog(int revision, Map<Service, List<String>> profiles, List<String> otherDomains) {
         static Catalog bundled() {
             var profiles = new EnumMap<Service, List<String>>(Service.class);
@@ -140,8 +148,26 @@ final class RoutePolicy {
             return host;
         }
 
+        List<String> serviceDomains(Service service) {
+            List<String> reviewed = switch (service) {
+                case YANDEX -> List.of("kinopoisk.ru", "yandex.com", "yastatic-net.ru");
+                case WILDBERRIES -> List.of("paywb.com");
+                case OZON -> List.of("ozon.market", "ozon.travel");
+                case VK -> List.of("cdn-vk.ru", "vkmessenger.com", "vkvideo.ru");
+                case GOSUSLUGI -> List.of("gu-st.ru");
+                default -> Collections.emptyList();
+            };
+            return Stream.concat(service.domains.stream(), profiles.get(service).stream()
+                .filter(host -> service.domains.stream().anyMatch(root -> underRoot(host, root))
+                    || reviewed.stream().anyMatch(root -> underRoot(host, root))))
+                .distinct().collect(Collectors.toList());
+        }
+
         List<String> russianDomains() {
-            return Stream.concat(RU_ZONES.stream(), Stream.concat(otherDomains.stream(), profiles.values().stream().flatMap(List::stream))
+            var general = otherDomains.stream().filter(host ->
+                APPROVED_GENERAL_ROOTS.stream().anyMatch(root -> underRoot(host, root)));
+            var services = Arrays.stream(Service.values()).flatMap(service -> serviceDomains(service).stream());
+            return Stream.concat(RU_ZONES.stream(), Stream.concat(general, services)
                 .filter(host -> !RU_ZONES.contains(host.substring(host.lastIndexOf('.') + 1))))
                 .distinct().map(host -> "domain:" + host).collect(Collectors.toList());
         }
@@ -283,7 +309,7 @@ final class RoutePolicy {
         }
         for (var entry : services.entrySet()) {
             var domains = new JSONArray();
-            for (String domain : catalog.profiles.get(entry.getKey())) domains.put("domain:" + domain);
+            for (String domain : catalog.serviceDomains(entry.getKey())) domains.put("domain:" + domain);
             rows.put(new JSONObject().put("type", "field").put("domain", domains)
                 .put("outboundTag", entry.getValue().tag));
         }

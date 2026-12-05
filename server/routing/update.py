@@ -11,6 +11,16 @@ from urllib.request import urlopen
 SOURCE = "https://russia.iplist.opencck.org/?format=json&data=domains"
 PRIMARY = dict(YANDEX="yandex.ru", WILDBERRIES="wb.ru", OZON="ozon.ru", RUSTORE="rustore.ru",
                MAX="max.ru", VK="vk.com", AVITO="avito.ru", GIS="2gis.ru", GOSUSLUGI="gosuslugi.ru")
+# Keep these reviewed roots in sync with Android's RoutePolicy.Catalog.
+GENERAL_ROOTS = {"api.cdek.shopping", "detmir.st", "habr.com", "habrastorage.org", "onepricecoffee.com", "x5static.net"}
+SERVICE_ROOTS = {
+    "YANDEX": {"kinopoisk.ru", "yandex.com", "yastatic-net.ru"},
+    "WILDBERRIES": {"paywb.com"},
+    "OZON": {"ozon.market", "ozon.travel"},
+    "VK": {"cdn-vk.ru", "vkmessenger.com", "vkvideo.ru"},
+    "GOSUSLUGI": {"gu-st.ru"},
+}
+MIN_PORTALS = 70
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
@@ -40,64 +50,94 @@ def compact(hosts):
 def build(source, seed):
     if not isinstance(source, dict) or not set(PRIMARY.values()) <= source.keys():
         raise ValueError("Incomplete IPList response")
-    owners = {host: group for group, hosts in seed.items() for host in hosts}
-    profiles = {key: set(values) for key, values in seed.items()}
+    profiles = {service: set(hosts) for service, hosts in seed.items()}
+    trusted = {service: hosts | SERVICE_ROOTS.get(service, set()) for service, hosts in profiles.items()}
     mapping = {portal: key for key, portal in PRIMARY.items()}
     mapping["dzen.ru"] = "YANDEX"
-    all_hosts = set()
-    candidates = {}
+    extra = set()
     for portal, tokens in source.items():
         if not isinstance(tokens, list) or not tokens:
             raise ValueError("Empty portal: " + portal)
         service = mapping.get(portal) or {"yandex": "YANDEX", "vk": "VK"}.get(portal.partition("@")[0])
         for token in tokens:
             host = hostname(token)
-            all_hosts.add(host)
-            if service:
-                candidates.setdefault(host, set()).add(service)
-    for host in sorted(candidates, key=lambda h: (h.count("."), h)):
-        if any(parent in owners for parent in suffixes(host)):
-            continue
-        groups = candidates[host]
-        if len(groups) == 1 and not any(root.endswith("." + host) for root in owners):
-            group = next(iter(groups))
-            owners[host] = group
-            profiles[group].add(host)
-    extra = {host for host in all_hosts if not any(parent in owners for parent in suffixes(host))}
+            ancestors = suffixes(host)
+            if service and not trusted[service].isdisjoint(ancestors):
+                profiles[service].add(host)
+            if not GENERAL_ROOTS.isdisjoint(ancestors):
+                extra.add(host)
     return {"schema": 1, "services": seed,
-            "serviceDomains": {k: compact(v - set(seed[k])) for k, v in profiles.items()},
+            "serviceDomains": {k: sorted(set(compact(v)) - set(seed[k])) for k, v in profiles.items()},
             "domains": compact(extra)}
 
 
-def update(output):
-    seed = json.loads(Path(__file__).with_name("seed.json").read_text())["services"]
+def read_json(path):
+    return json.loads(path.read_bytes()) if path.exists() else {}
+
+
+def atomic_json(path, value):
+    body = json.dumps(value, separators=(",", ":")).encode()
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        try:
+            temp.write(body)
+            temp.flush()
+            os.fsync(temp.fileno())
+            os.chmod(temp.name, 0o644)
+            os.replace(temp.name, path)
+            fd = os.open(path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+
+
+def update(output, revision_floor=0):
+    seed = read_json(Path(__file__).with_name("seed.json"))["services"]
+    state_path = output.with_suffix(".state.json")
     with output.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        state = read_json(state_path)
+        previous = read_json(output)
+        saved = state.get("catalog", {})
+        if saved.get("revision", 0) > previous.get("revision", 0):
+            previous = saved
+            atomic_json(output, previous)
+
         with urlopen(SOURCE, timeout=30) as response:
             raw = response.read(8 * 1024 * 1024 + 1)
         if len(raw) > 8 * 1024 * 1024:
             raise ValueError("Oversized IPList response")
-        catalog = build(json.loads(raw), seed)
-        previous = json.loads(output.read_bytes()) if output.exists() else {}
-        if previous and all(previous.get(k) == v for k, v in catalog.items()):
-            return
-        revision = previous.get("revision", 0) + 1
-        body = json.dumps(dict(catalog, revision=revision), separators=(",", ":")).encode()
-        if (revision > 2147483647 or len(body) > 65536 or len(catalog["domains"]) > 2048
+        source = json.loads(raw)
+        catalog = build(source, seed)
+        portals = len(source)
+        entries = sum(map(len, source.values()))
+        if (portals < MIN_PORTALS or portals * 4 < state.get("portals", 0) * 3
+                or entries * 4 < state.get("entries", 0) * 3):
+            raise ValueError("IPList feed shrank unexpectedly")
+
+        revision = previous.get("revision", 0)
+        unchanged = revision > revision_floor and all(previous.get(k) == v for k, v in catalog.items())
+        if unchanged:
+            catalog = previous
+        else:
+            catalog["revision"] = max(revision, revision_floor) + 1
+        body = json.dumps(catalog, separators=(",", ":")).encode()
+        if (catalog["revision"] > 2147483647 or len(body) > 65536 or len(catalog["domains"]) > 2048
                 or any(len(v) > 512 for v in catalog["serviceDomains"].values())):
             raise ValueError("Android catalog limit exceeded")
-        with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as temp:
-            try:
-                temp.write(body)
-                temp.flush()
-                os.fsync(temp.fileno())
-                os.chmod(temp.name, 0o644)
-                os.replace(temp.name, output)
-            finally:
-                Path(temp.name).unlink(missing_ok=True)
+        next_state = {"catalog": catalog, "portals": max(portals, state.get("portals", 0)),
+                      "entries": max(entries, state.get("entries", 0))}
+        if next_state != state:
+            atomic_json(state_path, next_state)
+        if not unchanged:
+            atomic_json(output, catalog)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    update(parser.parse_args().output)
+    parser.add_argument("--revision-floor", type=int, default=0, help="Last published revision if restoring without backups")
+    args = parser.parse_args()
+    update(args.output, args.revision_floor)
