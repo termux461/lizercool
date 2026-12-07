@@ -134,6 +134,23 @@ public final class SubscriptionAudit {
         expectRejected("[]", true);
         expectRejected("{\"outbounds\":[]}", true);
         RoutePolicy policy = checkRoutes();
+        // Reproduce the user's template, with only a synthetic VLESS endpoint.
+        var actualTemplate = new JSONObject().put("outbounds", new JSONArray().put(raw)
+            .put(new JSONObject().put("tag", "direct").put("protocol", "freedom"))
+            .put(new JSONObject().put("tag", "block").put("protocol", "blackhole")))
+            .put("dns", new JSONObject().put("servers", new JSONArray().put("1.1.1.1").put("1.0.0.1")).put("queryStrategy", "UseIP"))
+            .put("routing", new JSONObject().put("domainMatcher", "hybrid").put("domainStrategy", "IPIfNonMatch")
+                .put("rules", new JSONArray()
+                    .put(new JSONObject().put("type", "field").put("protocol", new JSONArray().put("bittorrent")).put("outboundTag", "direct"))
+                    .put(new JSONObject().put("type", "field").put("domain", new JSONArray().put("domain:ru").put("domain:su").put("domain:xn--p1ai")).put("outboundTag", "direct"))));
+        var actualRouting = Xray.parseServers(actualTemplate.toString()).get(0).routing();
+        check(!actualRouting.partial() && !actualRouting.restrictiveUnsupported() && actualRouting.torrentBypassIgnored()
+            && actualRouting.rules().size() == 1, "Exact provider template: preserve RU rule, explicitly omit unrestricted torrent bypass");
+        check(!policy.withProvider(actualRouting).effectiveRules(true).toString().contains("bittorrent")
+            && !policy.withProvider(actualRouting).effectiveRules(false).toString().contains("bittorrent"),
+            "P2P is not given a blanket direct exception");
+        check(policy.withProvider(actualRouting).effectiveRules(true).getJSONObject(0).getJSONArray("domain").length() == 3,
+            "All three Russian suffixes are retained");
         var providerDoc = new JSONObject().put("outbounds", new JSONArray()
             .put(raw).put(new JSONObject().put("tag", "ru-direct").put("protocol", "freedom"))
             .put(new JSONObject().put("tag", "deny").put("protocol", "blackhole")))
@@ -229,6 +246,8 @@ public final class SubscriptionAudit {
                 "Android never asks Xray to enumerate interfaces to name the existing TUN");
             check(inbounds.getJSONObject(1).getString("listen").equals("127.0.0.1"), "Health proxy listens on loopback");
             check(config.getJSONObject("env").length() == 1, "Never import remote env");
+            check(!config.getJSONArray("inbounds").getJSONObject(0).getJSONObject("sniffing").getBoolean("routeOnly"),
+                "Online profile re-resolves sniffed names like the provider template");
             var localRules = config.getJSONObject("routing").getJSONArray("rules");
             check(localRules.getJSONObject(3).getString("outboundTag").equals("vpn") &&
                 localRules.getJSONObject(3).getJSONArray("domain").getString(0).equals("full:cp.cloudflare.com") &&
