@@ -388,8 +388,7 @@ final class Xray {
         JSONArray gateways = new JSONArray().put("10.77.0.1/30").put("fd77::1/126");
         JSONObject tun = new JSONObject().put("tag", "tun").put("protocol", "tun")
             .put("settings", new JSONObject().put("name", "lizercool0").put("mtu", 1400).put("gateway", gateways))
-            .put("sniffing", new JSONObject().put("enabled", true).put("routeOnly", false)
-                .put("destOverride", new JSONArray().put("http").put("tls").put("quic")));
+            .put("sniffing", tunSniffing());
         JSONArray inbounds = new JSONArray().put(tun).put(probeInbound(probePort,
             new JSONArray().put(new JSONObject().put("user", probeUser(0)).put("pass", password))));
         JSONArray outbounds = new JSONArray().put(server.outbound()).put(directOutbound()).put(dnsOutbound(policy, false))
@@ -415,6 +414,12 @@ final class Xray {
             .put("routing", new JSONObject().put("domainStrategy", "AsIs").put("rules", routes))
             .put("dns", splitDns(policy, hosts))
             .put("log", new JSONObject().put("loglevel", "none").put("access", "none").put("error", "none"));
+    }
+
+    // Shared default for every hostname, not a per-service workaround.
+    private static JSONObject tunSniffing() throws JSONException {
+        return new JSONObject().put("enabled", true).put("routeOnly", false)
+            .put("destOverride", new JSONArray().put("http").put("tls").put("quic"));
     }
 
     // Use the same resolver for named DIRECT destinations in both modes.
@@ -468,8 +473,7 @@ final class Xray {
         var gateways = new JSONArray().put("10.77.0.1/30").put("fd77::1/126");
         var tun = new JSONObject().put("tag", "tun").put("protocol", "tun")
             .put("settings", new JSONObject().put("name", "lizercool0").put("mtu", 1400).put("gateway", gateways))
-            .put("sniffing", new JSONObject().put("enabled", true).put("routeOnly", false)
-                .put("destOverride", new JSONArray().put("http").put("tls").put("quic")));
+            .put("sniffing", tunSniffing());
         var inbounds = new JSONArray().put(tun);
         var outbounds = new JSONArray().put(new JSONObject().put("tag", "blocked").put("protocol", "blackhole"))
             .put(directOutbound()).put(dnsOutbound(policy, true));

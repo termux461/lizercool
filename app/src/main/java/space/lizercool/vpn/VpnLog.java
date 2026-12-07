@@ -27,23 +27,12 @@ final class VpnLog {
         CELLULAR_REQUEST_FAILED("Android отклонил запрос резервной мобильной сети"),
         CATALOG_OK("Каталог маршрутизации проверен"),
         CATALOG_FAILED("Каталог недоступен или отклонён · сохранены прежние правила"),
-        DOMESTIC_DNS_FAILED("Российский DNS не отвечает · проверьте маршрутизацию"),
         GUARD_STARTED("Защитное ядро запущено"),
         GUARD_FAILED("Защитное ядро не запустилось · полная блокировка"),
         PROVIDER_ROUTING("Маршрутизация из подписки обработана"),
         PROVIDER_PARTIAL("Часть правил подписки не поддерживается · используются явные правила и каталог"),
         PROVIDER_EMPTY("Подписка не содержит импортируемых маршрутов"),
-        PROVIDER_TORRENT_IGNORED("DIRECT для BitTorrent пропущен: разрешён только утверждённый обход"),
-        RU_TUN_HTTP("HTTPS через TUN: HTTP-ошибка или непроверенный переход"),
-        RU_PHYSICAL_HTTP("HTTPS по физической сети: HTTP-ошибка или непроверенный переход"),
-        RU_TUN_HTTPS_OK("HTTPS через TUN: получен ответ"),
-        RU_TUN_DNS("HTTPS через TUN: ошибка DNS"),
-        RU_TUN_TLS("HTTPS через TUN: ошибка TLS"),
-        RU_TUN_HTTPS_FAILED("HTTPS через TUN: соединение не установлено"),
-        RU_PHYSICAL_OK("HTTPS по физической сети: получен ответ"),
-        RU_PHYSICAL_DNS("HTTPS по физической сети: ошибка DNS"),
-        RU_PHYSICAL_TLS("HTTPS по физической сети: ошибка TLS"),
-        RU_PHYSICAL_FAILED("HTTPS по физической сети: соединение не установлено");
+        PROVIDER_TORRENT_IGNORED("DIRECT для BitTorrent пропущен: разрешён только утверждённый обход");
 
         final String label;
         Event(String label) { this.label = label; }

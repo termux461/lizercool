@@ -151,6 +151,11 @@ public final class SubscriptionAudit {
             "P2P is not given a blanket direct exception");
         check(policy.withProvider(actualRouting).effectiveRules(true).getJSONObject(0).getJSONArray("domain").length() == 3,
             "All three Russian suffixes are retained");
+        var ruBase = RoutePolicy.defaults();
+        for (String zone : new String[]{"domain:ru", "domain:su", "domain:xn--p1ai"}) {
+            check(ruBase.catalog.russianDomains().contains(zone),
+                "Bundled baseline covers " + zone + " even without provider or site catalog");
+        }
         var providerDoc = new JSONObject().put("outbounds", new JSONArray()
             .put(raw).put(new JSONObject().put("tag", "ru-direct").put("protocol", "freedom"))
             .put(new JSONObject().put("tag", "deny").put("protocol", "blackhole")))

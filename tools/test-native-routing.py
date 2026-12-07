@@ -88,6 +88,10 @@ try:
             "full:ya.ru": "127.0.0.1",
             "full:blocked.ru": "127.0.0.1",
             "full:unmatched.example.net": "127.0.0.1",
+            "full:generic-test.ru": "127.0.0.1",
+            "full:generic-test.su": "127.0.0.1",
+            "full:generic-test.xn--p1ai": "127.0.0.1",
+            "full:generic-test.ru.example.net": "127.0.0.1",
         })
         # Remove the independent LAN bypass for this synthetic loopback fixture.
         config["routing"]["rules"] = [
@@ -115,6 +119,10 @@ try:
                     ("blocked.ru", False, False),
                     ("blocked.ru", True, False),
                     ("unmatched.example.net", False, False),
+                    ("generic-test.ru", True, profile != "strict"),
+                    ("generic-test.su", True, profile != "strict"),
+                    ("generic-test.xn--p1ai", True, profile != "strict"),
+                    ("generic-test.ru.example.net", False, False),
                 ):
                     actual = request(port, "127.0.0.1" if literal else name, name, server.server_port, literal)
                     if actual != expected:

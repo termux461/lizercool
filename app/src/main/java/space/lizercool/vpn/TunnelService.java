@@ -968,12 +968,8 @@ public final class TunnelService extends VpnService {
         }
         healthIo.execute(() -> {
             boolean ready = probeEndpoints(probe);
-            boolean dnsReady = !ready || probe.preflightServer != null || tunnelDnsResponds(probe, false);
-            boolean domesticReady = !ready || probe.preflightServer != null || tunnelDnsResponds(probe, true);
-            execute(() -> {
-                if (health == probe && !domesticReady) VpnLog.add(VpnLog.Event.DOMESTIC_DNS_FAILED);
-                finishHealth(probe, ready, dnsReady);
-            });
+            boolean dnsReady = !ready || probe.preflightServer != null || tunnelDnsResponds(probe);
+            execute(() -> finishHealth(probe, ready, dnsReady));
         });
     }
 
@@ -990,7 +986,7 @@ public final class TunnelService extends VpnService {
         return false;
     }
 
-    private boolean tunnelDnsResponds(Health probe, boolean domestic) {
+    private boolean tunnelDnsResponds(Health probe) {
         // Bind to this VPN before sending to its virtual DNS address, even during a handoff.
         try {
             Network vpn = networkManager.getActiveNetwork();
@@ -998,7 +994,7 @@ public final class TunnelService extends VpnService {
             try (var socket = new java.net.DatagramSocket()) {
                 vpn.bindSocket(socket);
                 socket.connect(InetAddress.getByName(Xray.TUN_DNS), 53);
-                return domestic ? TunnelDnsProbe.domestic(socket) : TunnelDnsProbe.query(socket);
+                return TunnelDnsProbe.query(socket);
             }
         } catch (IOException | RuntimeException unavailable) {
             return false;
@@ -1021,96 +1017,16 @@ public final class TunnelService extends VpnService {
             if (++healthFailures < 2) healthTimer = schedule(() -> checkHealth(probe), 1_000);
             else retryCore(probe.path, "DNS через туннель недоступен");
         } else if (ready) {
-            boolean firstConnected = state != State.CONNECTED;
             healthFailures = 0;
             reconnecting = false;
             handoff.connected(probe.path);
             update(State.CONNECTED);
-            if (firstConnected) diagnoseDomesticHttps(probe);
             healthTimer = schedule(() -> checkHealth(probe), HEALTH_INTERVAL_MS);
             reconcile();
         } else if ((!(current.policy.killSwitch || systemAlwaysOn()) || state != State.CONNECTED) && ++healthFailures < 2) {
             healthTimer = schedule(() -> checkHealth(probe), 1_000);
         } else {
             retryCore(probe.path, NODE_UNAVAILABLE);
-        }
-    }
-
-    // Fixed public endpoints only. No browsing history or credentials in logs.
-    private void diagnoseDomesticHttps(Health probe) {
-        Network vpn = networkManager.getActiveNetwork();
-        Network physical = probe.path.network();
-        if (vpn == null || !routesInstalled(vpn)) return;
-        peerDnsIo.execute(() -> {
-            for (String host : new String[]{"ya.ru", "yandex.ru"}) {
-                if (probe.cancellation.cancelled()) return;
-                var tunnelResult = domesticHttps(vpn, host, false);
-                if (probe.cancellation.cancelled()) return;
-                var physicalResult = domesticHttps(physical, host, true);
-                execute(() -> {
-                    if (disposed || health != probe || stopQueued || state != State.CONNECTED) return;
-                    VpnLog.add(tunnelResult.event, tunnelResult.detail);
-                    VpnLog.add(physicalResult.event, physicalResult.detail);
-                });
-            }
-        });
-    }
-
-    private record DomesticResult(VpnLog.Event event, String detail) {}
-    private static final java.util.Set<String> DOMESTIC_PROBE_HOSTS =
-        java.util.Collections.unmodifiableSet(new java.util.HashSet<>(java.util.Arrays.asList(
-            "ya.ru", "www.ya.ru", "yandex.ru", "www.yandex.ru", "yandex.com", "www.yandex.com")));
-
-    private static DomesticResult domesticHttps(Network network, String host, boolean physical) {
-        String label = host;
-        int redirects = 0;
-        try {
-            URL target = new URL("https://" + host + "/");
-            for (int i = 0; i < 4; i++) {
-                java.net.HttpURLConnection c = null;
-                try {
-                    c = (java.net.HttpURLConnection) network.openConnection(target, java.net.Proxy.NO_PROXY);
-                    c.setInstanceFollowRedirects(false);
-                    c.setUseCaches(false);
-                    c.setConnectTimeout(4500);
-                    c.setReadTimeout(4500);
-                    c.setRequestMethod("GET");
-                    c.setRequestProperty("Accept", "text/html");
-                    int status = c.getResponseCode();
-                    if (status >= 200 && status < 300) {
-                        try (var body = c.getInputStream()) { body.read(); }
-                        return new DomesticResult(physical ? VpnLog.Event.RU_PHYSICAL_OK : VpnLog.Event.RU_TUN_HTTPS_OK,
-                            label + " · HTTP " + status + " · переходов " + redirects);
-                    }
-                    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
-                        String location = c.getHeaderField("Location");
-                        if (location != null) {
-                            URL next = new URL(target, location);
-                            if ("https".equals(next.getProtocol()) && next.getUserInfo() == null
-                                    && (next.getPort() == -1 || next.getPort() == 443)
-                                    && DOMESTIC_PROBE_HOSTS.contains(next.getHost().toLowerCase(java.util.Locale.ROOT))) {
-                                redirects++;
-                                target = next;
-                                continue;
-                            }
-                        }
-                        return new DomesticResult(physical ? VpnLog.Event.RU_PHYSICAL_HTTP : VpnLog.Event.RU_TUN_HTTP,
-                            label + " · HTTP " + status + " · переход не проверен");
-                    }
-                    return new DomesticResult(physical ? VpnLog.Event.RU_PHYSICAL_HTTP : VpnLog.Event.RU_TUN_HTTP,
-                        label + " · HTTP " + status);
-                } finally {
-                    if (c != null) c.disconnect();
-                }
-            }
-            return new DomesticResult(physical ? VpnLog.Event.RU_PHYSICAL_HTTP : VpnLog.Event.RU_TUN_HTTP,
-                label + " · превышен лимит переходов");
-        } catch (java.net.UnknownHostException failure) {
-            return new DomesticResult(physical ? VpnLog.Event.RU_PHYSICAL_DNS : VpnLog.Event.RU_TUN_DNS, label);
-        } catch (javax.net.ssl.SSLException failure) {
-            return new DomesticResult(physical ? VpnLog.Event.RU_PHYSICAL_TLS : VpnLog.Event.RU_TUN_TLS, label);
-        } catch (IOException | RuntimeException failure) {
-            return new DomesticResult(physical ? VpnLog.Event.RU_PHYSICAL_FAILED : VpnLog.Event.RU_TUN_HTTPS_FAILED, label);
         }
     }
 
