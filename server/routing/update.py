@@ -183,24 +183,87 @@ def provider_routes(value):
     return result
 
 
+def validate_catalog(catalog):
+    """Reject documents the Android schema cannot consume."""
+    if (not isinstance(catalog, dict) or type(catalog.get("schema")) is not int
+            or catalog["schema"] != 1 or type(catalog.get("revision")) is not int
+            or not 1 <= catalog["revision"] <= 2147483647):
+        raise ValueError("Invalid catalog version")
+
+    def hosts(values, minimum, maximum):
+        if not isinstance(values, list) or not minimum <= len(values) <= maximum:
+            raise ValueError("Invalid catalog domain list")
+        for host in values:
+            if not isinstance(host, str) or hostname(host) != host:
+                raise ValueError("Invalid canonical catalog domain")
+        return values
+
+    services = catalog.get("services")
+    if not isinstance(services, dict) or set(services) != set(PRIMARY):
+        raise ValueError("Incomplete service catalog")
+    extra = catalog.get("serviceDomains", {key: [] for key in PRIMARY})
+    if not isinstance(extra, dict) or set(extra) != set(PRIMARY):
+        raise ValueError("Incomplete extended service catalog")
+    owners = {}
+    for service in PRIMARY:
+        for host in hosts(services[service], 1, 64) + hosts(extra[service], 0, 512):
+            if host in owners:
+                raise ValueError("Duplicate service domain")
+            owners[host] = service
+    for host, service in owners.items():
+        if any(parent in owners and owners[parent] != service for parent in suffixes(host)[1:]):
+            raise ValueError("Overlapping service domains")
+    hosts(catalog.get("domains", []), 0, 2048)
+    reviewed_cidrs(catalog.get("directCidrs", []))
+    provider_routes({key: catalog.get(key, []) for key in PROVIDER_FIELDS})
+    if len(json.dumps(catalog, separators=(",", ":")).encode()) > 65536:
+        raise ValueError("Catalog exceeds Android size limit")
+    return catalog
+
+
+def load_catalog_snapshot(path):
+    """Return a valid snapshot, or None. Never silently use corrupt rules."""
+    try:
+        if not path.exists():
+            return None
+        return validate_catalog(read_json(path))
+    except (ValueError, TypeError, OSError, RecursionError):
+        return None
+
+
 def update(output, revision_floor=0, allow_route_removal=False, direct_cidrs=None, routes=None):
     seed = read_json(Path(__file__).with_name("seed.json"))["services"]
     state_path = output.with_suffix(".state.json")
     with output.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        state = read_json(state_path)
-        saved = state.get("catalog", {})
-        try:
-            previous = read_json(output)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            if not (saved.get("schema") == 1 and isinstance(saved.get("revision"), int)
-                    and saved["revision"] > 0 and isinstance(saved.get("domains"), list)
-                    and isinstance(saved.get("serviceDomains"), dict) and saved.get("services") == seed):
-                raise
-            previous = {}
-        if saved.get("revision", 0) > previous.get("revision", 0):
+        published = load_catalog_snapshot(output)
+        state = {}
+        saved = None
+        if state_path.exists():
+            try:
+                candidate = read_json(state_path)
+                if not isinstance(candidate, dict):
+                    raise ValueError("Invalid state")
+                saved = validate_catalog(candidate.get("catalog"))
+                if any(type(candidate.get(key)) is not int or candidate[key] < 0 for key in ("portals", "entries")):
+                    raise ValueError("Invalid state counters")
+                state = candidate
+            except (ValueError, TypeError, OSError, RecursionError):
+                # Recover from the published catalog, not from untrusted or
+                # truncated state. Preserve all previously published routes.
+                saved = None
+        if published is None and saved is None and (output.exists() or state_path.exists()):
+            raise ValueError("No valid catalog snapshot; restore backup before updating")
+        if published is not None and saved is not None and published["revision"] == saved["revision"] and published != saved:
+            raise ValueError("Conflicting catalog snapshots at same revision")
+        previous = published or {}
+        if saved is not None and saved["revision"] > previous.get("revision", 0):
             previous = saved
             atomic_json(output, previous)
+        if state_path.exists() and not state:
+            # The previous feed counters cannot be reconstructed from a
+            # compact catalog. Keep coverage checks and MIN_PORTALS active.
+            print("Warning: recovered catalog from published snapshot; rebuilding feed counters", file=__import__("sys").stderr)
 
         with urlopen(SOURCE, timeout=30) as response:
             raw = response.read(8 * 1024 * 1024 + 1)
@@ -238,6 +301,7 @@ def update(output, revision_floor=0, allow_route_removal=False, direct_cidrs=Non
         if (catalog["revision"] > 2147483647 or len(body) > 65536 or len(catalog["domains"]) > 2048
                 or any(len(v) > 512 for v in catalog["serviceDomains"].values())):
             raise ValueError("Android catalog limit exceeded")
+        validate_catalog(catalog)
         next_state = {"catalog": catalog, "portals": max(portals, state.get("portals", 0)),
                       "entries": max(entries, state.get("entries", 0))}
         if next_state != state:

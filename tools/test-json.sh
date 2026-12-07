@@ -41,6 +41,6 @@ sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 if [[ -n "$sdk" ]]; then
   platform="$sdk/platforms/android-35/android.jar"
   javac --release 17 -encoding UTF-8 -cp "$work:$cp:$platform" -d "$work" \
-    "$src/AccessLease.java" "$src/LizercoolApi.java" "$src/ProxyGet.java" "$src/SessionStore.java" "$src/SubscriptionCheck.java" "$android_dir/tests/ApiAudit.java"
+    "$src/AccessLease.java" "$src/LizercoolApi.java" "$src/ProxyGet.java" "$src/SessionStore.java" "$src/SubscriptionCheck.java" "$src/VpnLog.java" "$android_dir/tests/ApiAudit.java"
   java -cp "$work:$cp:$platform" space.lizercool.vpn.ApiAudit
 fi

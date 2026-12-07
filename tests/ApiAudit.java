@@ -127,6 +127,10 @@ public final class ApiAudit {
         if (store.catalogDelay(now) != 0) throw new AssertionError("Initial catalog fetch is due immediately");
         store.acceptCatalog(remote.toString(), now);
         var cached = new SessionStore(prefs).policy();
+        var revisedOnly = new JSONObject(remote.toString()).put("revision", 3);
+        if (!cached.catalog.sameRoutes(RoutePolicy.Catalog.parse(revisedOnly))
+                || cached.catalog.equals(RoutePolicy.Catalog.parse(revisedOnly)))
+            throw new AssertionError("Revision-only update preserves effective routes");
         if (cached.catalog.revision() != 2 || !cached.xrayRules().toString().contains("domain:images.habrastorage.org")
                 || cached.xrayRules().toString().contains("domain:media.example.net")
                 || cached.xrayRules().toString().contains("domain:grs.dbankcloud.com")
@@ -150,6 +154,9 @@ public final class ApiAudit {
             } catch (org.json.JSONException expected) { }
         }
         if (!cached.catalog.equals(store.policy().catalog)) throw new AssertionError("Damaged last good snapshot");
+        if (store.acceptCatalogForSession("session=stale_fixture", remote.toString(), now + 10)
+                || !cached.catalog.equals(store.policy().catalog))
+            throw new AssertionError("Ignore stale session's routing catalog without a success notification");
     }
 
     private static void checkProbeCancellation() throws IOException {
@@ -384,6 +391,14 @@ public final class ApiAudit {
                 || securityPoll.nextCheck() != due) {
             throw new AssertionError("Tunnel checks renew the lease independently of the displayed catalog");
         }
+        var changedRoute = new RoutePolicy.ProviderRouting(java.util.Collections.singletonList(
+            new RoutePolicy.ProviderRule("direct", java.util.Collections.singletonList("domain:ru"),
+                java.util.Collections.emptyList())), false, false);
+        var updated = new Xray.Server("One", "raw", old.outbound(), "one", "", changedRoute);
+        var verifiedUpdate = catalog.after(confirmedList(poll, List.of(updated, added)), "one", false, poll);
+        if (verifiedUpdate.servers().size() != 1 || !verifiedUpdate.servers().get(0).routing().equals(changedRoute)
+                || verifiedUpdate.nextCheck() != due)
+            throw new AssertionError("Security poll updates existing route policy without adding nodes or delaying scheduled refresh");
         var revokedNode = catalog.after(confirmedList(poll, List.of(added)), "one", false, poll);
         if (!revokedNode.servers().isEmpty() || revokedNode.nextCheck() != due) {
             throw new AssertionError("Remove revoked nodes even with auto-refresh disabled");

@@ -136,8 +136,19 @@ final class SessionStore {
         synchronized (SESSION_LOCK) {
             Session current = readSession();
             if (current.unavailable || (!current.cookie.isEmpty() && !current.cookie.equals(expected))) return false;
+            String sealed = prefs.getString("session", null);
+            String selected = prefs.getString("selectedServer", null);
+            String expiry = prefs.getString("subscriptionExpiresAt", null);
+            long refreshed = prefs.getLong("subscriptionRefreshedAt", 0);
+            SessionCatalog previous = latest;
             latest = null;
-            return withoutSubscriptionDates(prefs.edit().remove("session").remove("selectedServer")).commit();
+            if (withoutSubscriptionDates(prefs.edit().remove("session").remove("selectedServer")).commit()) return true;
+            // Android commit() can change the in-memory map even when disk
+            // persistence fails. Restore a consistent view and permit retry.
+            prefs.edit().putString("session", sealed).putString("selectedServer", selected)
+                .putString("subscriptionExpiresAt", expiry).putLong("subscriptionRefreshedAt", refreshed).apply();
+            latest = previous;
+            return false;
         }
     }
 
@@ -274,9 +285,13 @@ final class SessionStore {
         }
     }
 
-    void acceptCatalogForSession(String cookie, String raw, long now) throws org.json.JSONException {
+    boolean acceptCatalogForSession(String cookie, String raw, long now) throws org.json.JSONException {
         synchronized (SESSION_LOCK) {
-            if (currentCatalogSession(cookie)) acceptCatalog(raw, now);
+            // A response from an old, logged-out or revoked session is not a
+            // successful refresh and must not trigger a restart of the tunnel.
+            if (cookie.isEmpty() || !currentCatalogSession(cookie) || revokedSessions.contains(cookie)) return false;
+            acceptCatalog(raw, now);
+            return true;
         }
     }
 

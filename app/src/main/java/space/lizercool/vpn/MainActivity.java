@@ -615,7 +615,7 @@ public final class MainActivity extends Activity {
             case CONNECTED -> "Сервер ответил через VPN";
             case RECONNECTING, WAITING -> "Ждём доступную сеть или ответ сервера";
             case PROTECTING -> "Android применяет маршруты блокировки";
-            case BLOCKED -> "Kill Switch блокирует трафик VPN; прямые российские ресурсы доступны при наличии сети";
+            case BLOCKED -> "Kill Switch блокирует трафик VPN; доступность прямых маршрутов зависит от состояния защиты";
             case STOPPING -> "Останавливаем туннель";
             case FAILED -> "Не удалось запустить туннель";
             case OFF -> "VPN сейчас выключен";
@@ -1543,7 +1543,7 @@ public final class MainActivity extends Activity {
     }
 
     private void buildRoutes() {
-        title("Маршрутизация", "Укажите, какой трафик пойдёт напрямую, а какой через VPN.");
+        title("Маршрутизация", "Правила подписки и обязательные маршруты имеют приоритет. Ручные правила действуют только для оставшегося трафика.");
         var fallback = card("Остальной трафик", "Через VPN · обязательный маршрут по умолчанию", pale);
         add(body, fallback, 14);
 
@@ -1557,7 +1557,8 @@ public final class MainActivity extends Activity {
 
         add(body, text("Правила", 21, ink, true), 18);
         add(body, button("Добавить правило", primary, Color.WHITE, () -> editRule(-1)), 8);
-        if (policy.rules.isEmpty()) add(body, text("Все запросы идут по маршруту для остального трафика.", 14, muted, false), 10);
+        if (policy.rules.stream().noneMatch(rule -> rule.kind() != RoutePolicy.Kind.RU_DOMAINS && rule.kind() != RoutePolicy.Kind.LAN))
+            add(body, text("Нет дополнительных ручных правил. Обязательная маршрутизация действует.", 14, muted, false), 10);
         for (int i = 0; i < policy.rules.size(); i++) {
             int index = i;
             RoutePolicy.Rule rule = policy.rules.get(i);
@@ -1734,6 +1735,7 @@ public final class MainActivity extends Activity {
         add(inner, action, 3);
         showInput.run();
         builder.setTitle(old == null ? "Добавить правило" : "Изменить правило")
+            .setMessage("Правило не переопределяет маршруты подписки и обязательные исключения RU/LAN.")
             .setView(scroll).setPositiveButton("Сохранить", null).setNegativeButton("Отмена", null);
         if (old != null) builder.setNeutralButton("Удалить", (d, w) -> {
             var next = new ArrayList<>(policy.rules);

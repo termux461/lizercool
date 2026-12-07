@@ -69,7 +69,9 @@ public final class UpdateApk extends ContentProvider {
             GitHubUpdates.verifyCached(input, release);
             verify(context, release, apk);
             return true;
-        } catch (IOException unavailable) {
+        } catch (IOException | RuntimeException unavailable) {
+            // Corrupt APK metadata or a platform package-parser exception is a
+            // cache miss, not a permanent failure of update discovery.
             return false;
         }
     }

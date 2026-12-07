@@ -111,7 +111,7 @@ final class NetworkHandoff<N> {
         Retry previous = failed.get(path);
         int failures = previous == null ? 0 : previous.failures;
         long delay = Math.min(30_000, 1_000L << failures);
-        int nextDns = (dnsOffset(path) + 1) % path.dnsServers.size();
+        int nextDns = path.dnsServers.isEmpty() ? 0 : (dnsOffset(path) + 1) % path.dnsServers.size();
         if (preferred) {
             // Android may assign a new Network handle when the same Wi-Fi reappears.
             long delayBeforePromotion = Math.min(MAX_PROMOTION_RETRY_MS, FIRST_PROMOTION_RETRY_MS << failures);

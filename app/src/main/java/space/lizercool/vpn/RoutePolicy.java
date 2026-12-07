@@ -100,6 +100,14 @@ final class RoutePolicy {
 
     record Catalog(int revision, Map<Service, List<String>> profiles, List<String> otherDomains, List<String> directCidrs,
                    List<String> directDomains, List<String> proxyDomains, List<String> blockDomains) {
+        // Revisions are metadata; only a change to the route content needs
+        // a native restart. Keep equals() strict for same-revision validation.
+        boolean sameRoutes(Catalog other) {
+            return other != null && profiles.equals(other.profiles) && otherDomains.equals(other.otherDomains)
+                && directCidrs.equals(other.directCidrs) && directDomains.equals(other.directDomains)
+                && proxyDomains.equals(other.proxyDomains) && blockDomains.equals(other.blockDomains);
+        }
+
         static Catalog bundled() {
             var profiles = new EnumMap<Service, List<String>>(Service.class);
             for (Service service : Service.values()) profiles.put(service, service.domains);
@@ -275,7 +283,8 @@ final class RoutePolicy {
 
     static ProviderRouting importRouting(JSONObject document, JSONObject selected) throws JSONException {
         var routing = document.optJSONObject("routing");
-        if (routing == null) return ProviderRouting.EMPTY;
+        if (routing == null) return document.has("routing") && !document.isNull("routing")
+            ? new ProviderRouting(Collections.emptyList(), true, true) : ProviderRouting.EMPTY;
         var input = routing.optJSONArray("rules");
         if (input == null) return new ProviderRouting(Collections.emptyList(), routing.has("rules") || routing.has("balancers"), routing.has("rules") || routing.has("balancers"));
         var tags = new java.util.HashMap<String, String>();
@@ -317,7 +326,8 @@ final class RoutePolicy {
                 continue;
             }
             // Preserve AND semantics: never turn a conditional rule into an unrestricted one.
-            boolean simple = true;
+            boolean simple = (!rule.has("domain") || domains != null) && (!rule.has("ip") || ips != null)
+                && (!rule.has("network") || rule.opt("network") instanceof String);
             for (var keys = rule.keys(); keys.hasNext();) {
                 String key = keys.next();
                 if (!Arrays.asList("type", "outboundTag", "domain", "ip", "network", "ruleTag").contains(key)) simple = false;
@@ -608,7 +618,7 @@ final class RoutePolicy {
 
     JSONArray effectiveRules(boolean guarding) throws JSONException {
         var result = new JSONArray();
-        if (guarding && provider.restrictiveUnsupported())
+        if (provider.restrictiveUnsupported())
             return result.put(new JSONObject().put("type", "field").put("network", "tcp,udp").put("outboundTag", "blocked"));
         for (ProviderRule rule : provider.rules) {
             var names = providerDomains(rule);
@@ -632,6 +642,18 @@ final class RoutePolicy {
         }
         return result.put(new JSONObject().put("type", "field").put("network", "tcp,udp")
             .put("outboundTag", guarding ? "blocked" : "vpn"));
+    }
+
+    // Same precedence for DNS and destination routing. Ignore IP-only rules:
+    // a DNS question does not yet have an IP destination to classify.
+    JSONArray effectiveDomainRules(boolean guarding) throws JSONException {
+        var result = new JSONArray();
+        var effective = effectiveRules(guarding);
+        for (int i = 0; i < effective.length(); i++) {
+            var rule = effective.getJSONObject(i);
+            if (rule.has("domain")) result.put(rule);
+        }
+        return result;
     }
 
     JSONArray xrayRules() throws JSONException {

@@ -202,6 +202,8 @@ final class LizercoolApi {
         for (int redirects = 0; redirects < 4; redirects++) {
             HttpURLConnection c = request(target, "", null);
             try {
+                c.setUseCaches(false);
+                c.setRequestProperty("Cache-Control", "no-cache");
                 c.setRequestProperty("Accept", "application/json, text/plain;q=0.8, application/octet-stream;q=0.5");
                 c.setRequestProperty("x-hwid", device);
                 c.setRequestProperty("x-device-os", "Android");
@@ -300,7 +302,10 @@ final class LizercoolApi {
             }
             try (InputStream in = c.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                 byte[] buffer = new byte[4096];
+                long started = System.nanoTime();
                 for (int bytes; (bytes = in.read(buffer)) != -1;) {
+                    if (System.nanoTime() - started > 45_000_000_000L)
+                        throw new java.net.SocketTimeoutException("Response exceeded time limit");
                     if (out.size() + bytes > maxBody) throw new IOException("Ответ сервиса слишком большой.");
                     out.write(buffer, 0, bytes);
                 }

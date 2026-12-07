@@ -8,16 +8,6 @@ import java.util.concurrent.ThreadLocalRandom;
 final class TunnelDnsProbe {
     private static final byte[] PRIMARY = {7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0};
     private static final byte[] FALLBACK = {4, 'i', 'a', 'n', 'a', 3, 'o', 'r', 'g', 0};
-    private static final byte[] DOMESTIC_PRIMARY = {2, 'y', 'a', 2, 'r', 'u', 0};
-    private static final byte[] DOMESTIC_FALLBACK = {6, 'y', 'a', 'n', 'd', 'e', 'x', 2, 'r', 'u', 0};
-
-    static boolean domestic(DatagramSocket socket) throws IOException {
-        try {
-            if (query(socket, DOMESTIC_PRIMARY)) return true;
-        } catch (java.net.SocketTimeoutException firstTimeout) { /* Try another name. */ }
-        return query(socket, DOMESTIC_FALLBACK);
-    }
-
     static boolean query(DatagramSocket socket) throws IOException {
         try {
             if (query(socket, PRIMARY)) return true;
