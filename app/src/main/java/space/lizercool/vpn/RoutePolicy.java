@@ -98,11 +98,13 @@ final class RoutePolicy {
         return host.equals(root) || host.endsWith("." + root);
     }
 
-    record Catalog(int revision, Map<Service, List<String>> profiles, List<String> otherDomains, List<String> directCidrs) {
+    record Catalog(int revision, Map<Service, List<String>> profiles, List<String> otherDomains, List<String> directCidrs,
+                   List<String> directDomains, List<String> proxyDomains, List<String> blockDomains) {
         static Catalog bundled() {
             var profiles = new EnumMap<Service, List<String>>(Service.class);
             for (Service service : Service.values()) profiles.put(service, service.domains);
-            return new Catalog(0, Collections.unmodifiableMap(profiles), Collections.emptyList(), Collections.emptyList());
+            return new Catalog(0, Collections.unmodifiableMap(profiles), Collections.emptyList(), Collections.emptyList(),
+                Collections.emptyList(), Collections.emptyList(), Collections.emptyList());
         }
 
         static Catalog parse(JSONObject data) throws JSONException {
@@ -163,9 +165,38 @@ final class RoutePolicy {
                     } catch (IllegalArgumentException invalid) { throw new JSONException("Invalid direct CIDR", invalid); }
                 }
             }
+            var direct = providerDomains(data, "directDomains");
+            var proxy = providerDomains(data, "proxyDomains");
+            var block = providerDomains(data, "blockDomains");
+            for (String host : direct) {
+                for (String resolver : PUBLIC_DNS_DOMAINS) {
+                    if (underRoot(host, resolver) || underRoot(resolver, host))
+                        throw new JSONException("Public resolver cannot be a provider direct domain");
+                }
+                for (String denied : proxy) if (underRoot(host, denied) || underRoot(denied, host))
+                    throw new JSONException("Conflicting explicit direct/proxy domain");
+                for (String denied : block) if (underRoot(host, denied) || underRoot(denied, host))
+                    throw new JSONException("Conflicting explicit direct/block domain");
+            }
             return new Catalog(revision, Collections.unmodifiableMap(profiles),
-                Collections.unmodifiableList(new ArrayList<>(other)), Collections.unmodifiableList(new ArrayList<>(cidrs)));
+                Collections.unmodifiableList(new ArrayList<>(other)), Collections.unmodifiableList(new ArrayList<>(cidrs)),
+                direct, proxy, block);
         }
+
+        private static List<String> providerDomains(JSONObject data, String key) throws JSONException {
+            if (!data.has(key)) return Collections.emptyList();
+            var array = data.getJSONArray(key);
+            if (array.length() > 1024) throw new JSONException("Oversized provider domain list");
+            var result = new java.util.TreeSet<String>();
+            for (int i = 0; i < array.length(); i++) {
+                try { result.add(catalogHost(array, i)); }
+                catch (IllegalArgumentException invalid) { throw new JSONException("Invalid provider domain", invalid); }
+            }
+            return Collections.unmodifiableList(new ArrayList<>(result));
+        }
+
+        List<String> proxyMatchers() { return proxyDomains.stream().map(host -> "domain:" + host).collect(Collectors.toList()); }
+        List<String> blockMatchers() { return blockDomains.stream().map(host -> "domain:" + host).collect(Collectors.toList()); }
 
         private static String catalogHost(JSONArray hosts, int index) throws JSONException {
             if (!(hosts.get(index) instanceof String host) || !host.equals(domain(Kind.DOMAIN, host))
@@ -194,12 +225,13 @@ final class RoutePolicy {
             var general = otherDomains.stream().filter(host ->
                 APPROVED_GENERAL_ROOTS.stream().anyMatch(root -> underRoot(host, root)));
             var services = Arrays.stream(Service.values()).flatMap(service -> serviceDomains(service).stream());
-            return Stream.concat(RU_ZONES.stream(), Stream.concat(general, services)
+            return Stream.concat(RU_ZONES.stream(), Stream.concat(directDomains.stream(), Stream.concat(general, services))
                 .filter(host -> !RU_ZONES.contains(host.substring(host.lastIndexOf('.') + 1))))
                 .distinct().map(host -> "domain:" + host).collect(Collectors.toList());
         }
     }
 
+    static final List<String> PUBLIC_DNS_DOMAINS = immutableList("dns.google", "cloudflare-dns.com", "one.one.one.one", "dns.quad9.net", "quad9.net", "dns.adguard.com", "adguard-dns.com", "dns.nextdns.io", "nextdns.io", "dot.dns.yandex.net");
     private static final List<String> LOCAL_NETWORKS = Arrays.asList("10.0.0.0/8", "172.16.0.0/12",
         "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10");
 
@@ -404,7 +436,13 @@ final class RoutePolicy {
     }
 
     JSONArray effectiveRules(boolean guarding) throws JSONException {
-        var result = mandatoryDirectRules();
+        var result = new JSONArray();
+        if (!catalog.blockDomains().isEmpty()) result.put(new JSONObject().put("type", "field")
+            .put("domain", new JSONArray(catalog.blockMatchers())).put("outboundTag", "blocked"));
+        if (!catalog.proxyDomains().isEmpty()) result.put(new JSONObject().put("type", "field")
+            .put("domain", new JSONArray(catalog.proxyMatchers())).put("outboundTag", guarding ? "blocked" : "vpn"));
+        var mandatory = mandatoryDirectRules();
+        for (int i = 0; i < mandatory.length(); i++) result.put(mandatory.get(i));
         if (!guarding) {
             var local = xrayRules();
             for (int i = 0; i < local.length() - 1; i++) result.put(local.get(i));

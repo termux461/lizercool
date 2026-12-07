@@ -138,8 +138,25 @@ public final class SubscriptionAudit {
         for (var service : RoutePolicy.Service.values()) profiles.put(service.name(), new JSONArray(service.domains));
         var catalog = new JSONObject().put("schema", 1).put("revision", 1).put("services", profiles);
         catalog.put("directCidrs", new JSONArray().put("93.158.134.0/24"));
+        catalog.put("directDomains", new JSONArray().put("example.org"));
+        catalog.put("proxyDomains", new JSONArray().put("foreign.example.net"));
+        catalog.put("blockDomains", new JSONArray().put("blocked.example.net"));
         var catalogPolicy = policy.withCatalog(RoutePolicy.Catalog.parse(catalog));
-        check(catalogPolicy.effectiveRules(true).toString().contains("93.158.134.0/24"), "Reviewed IP-only routes survive guard");
+        var online = catalogPolicy.effectiveRules(false);
+        var offline = catalogPolicy.effectiveRules(true);
+        check(online.getJSONObject(0).getString("outboundTag").equals("blocked")
+            && online.getJSONObject(1).getString("outboundTag").equals("vpn")
+            && offline.getJSONObject(1).getString("outboundTag").equals("blocked")
+            && offline.toString().contains("93.158.134.0/24") && offline.toString().contains("domain:example.org"),
+            "Provider exceptions precede direct routes, and approved routes survive guard");
+        for (String invalid : Arrays.asList("dns.google", "example.net", "*.example.org")) {
+            catalog.put("directDomains", new JSONArray().put(invalid));
+            try {
+                RoutePolicy.Catalog.parse(catalog);
+                throw new AssertionError("Invalid direct domain accepted: " + invalid);
+            } catch (org.json.JSONException expected) { /* rejected */ }
+        }
+        catalog.put("directDomains", new JSONArray().put("example.org"));
         for (String denied : Arrays.asList("0.0.0.0/0", "::/0", "10.0.0.0/16", "127.0.0.0/16",
                 "100.64.0.0/16", "224.0.0.0/16", "8.8.8.8/32", "8.8.0.0/16", "77.88.8.0/24",
                 "93.158.134.1/24", "2001:db8::/32", "fc00::/32", "2606:4700:4700::/48", "64:ff9b::/96")) {
@@ -190,6 +207,7 @@ public final class SubscriptionAudit {
                 "Mandatory Russian rules precede local overrides");
             var dnsOut = config.getJSONArray("outbounds").getJSONObject(2);
             check(dnsOut.getJSONObject("settings").getJSONArray("rules").getJSONObject(0).getString("qType").equals("1,28")
+                && dnsOut.getJSONObject("settings").getJSONArray("rules").getJSONObject(1).getInt("rCode") == 0
                 && dnsOut.getJSONObject("streamSettings").getJSONObject("sockopt").getString("dialerProxy").equals("vpn"),
                 "Address DNS uses DoH and other query types can only dial the public resolver via VLESS");
             check(config.getJSONObject("dns").getJSONArray("servers").getString(0).equals("https://dns.google/dns-query")
@@ -203,7 +221,8 @@ public final class SubscriptionAudit {
                 && "direct".equals(localRules.getJSONObject(0).getString("outboundTag")), "DNS is handled before direct rules");
             var split = config.getJSONObject("dns");
             check(split.getBoolean("disableFallbackIfMatch")
-                && split.getJSONArray("servers").getJSONObject(1).getBoolean("skipFallback"), "DNS cannot fall back across classes");
+                && split.getJSONArray("servers").getJSONObject(1).getBoolean("skipFallback")
+                && split.getJSONArray("servers").getJSONObject(1).getBoolean("finalQuery"), "DNS cannot fall back across classes");
             var guard = Xray.guardConfig(policy, 17, null, 0, "");
             var guardOut = guard.getJSONArray("outbounds");
             var guardRules = guard.getJSONObject("routing").getJSONArray("rules");

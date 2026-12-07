@@ -387,7 +387,7 @@ final class Xray {
         JSONArray inbounds = new JSONArray().put(tun).put(probeInbound(probePort,
             new JSONArray().put(new JSONObject().put("user", probeUser(0)).put("pass", password))));
         JSONArray outbounds = new JSONArray().put(server.outbound()).put(new JSONObject().put("tag", "direct")
-            .put("protocol", "freedom")).put(dnsOutbound(policy.dns))
+            .put("protocol", "freedom")).put(dnsOutbound(policy, false))
             .put(new JSONObject().put("tag", "blocked").put("protocol", "blackhole"));
         JSONArray routes = new JSONArray().put(new JSONObject().put("type", "field").put("port", "53")
             .put("inboundTag", new JSONArray().put("tun")).put("outboundTag", "dns-out"))
@@ -416,12 +416,16 @@ final class Xray {
 
     private static JSONObject splitDns(RoutePolicy policy, JSONObject hosts) throws JSONException {
         hosts.put("full:" + DOMESTIC_HOST, new JSONArray().put("77.88.8.8").put("77.88.8.1"));
+        var servers = new JSONArray().put(policy.dns.dohUrl());
+        var exceptions = new JSONArray(policy.catalog.proxyMatchers());
+        for (String host : policy.catalog.blockMatchers()) hosts.put(host, "#5");
+        if (exceptions.length() != 0) servers.put(new JSONObject().put("address", policy.dns.dohUrl())
+            .put("tag", "dns-query").put("skipFallback", true).put("finalQuery", true).put("domains", exceptions));
+        servers.put(new JSONObject().put("address", "https://" + DOMESTIC_HOST + "/dns-query")
+            .put("tag", "dns-domestic").put("skipFallback", true).put("finalQuery", true)
+            .put("domains", new JSONArray(policy.catalog.russianDomains())));
         return new JSONObject().put("tag", "dns-query").put("hosts", hosts)
-            .put("disableFallbackIfMatch", true)
-            .put("servers", new JSONArray().put(policy.dns.dohUrl())
-                .put(new JSONObject().put("address", "https://" + DOMESTIC_HOST + "/dns-query")
-                    .put("tag", "dns-domestic").put("skipFallback", true)
-                    .put("domains", new JSONArray(policy.catalog.russianDomains()))));
+            .put("disableFallbackIfMatch", true).put("servers", servers);
     }
 
     private static JSONObject taggedRoute(String inbound, String outbound) throws JSONException {
@@ -447,15 +451,7 @@ final class Xray {
         var outbounds = new JSONArray().put(new JSONObject().put("tag", "blocked").put("protocol", "blackhole"))
             .put(new JSONObject().put("tag", "direct").put("protocol", "freedom")
                 .put("streamSettings", new JSONObject().put("sockopt", new JSONObject().put("domainStrategy", "ForceIP"))))
-            .put(new JSONObject().put("tag", "dns-out").put("protocol", "dns")
-                .put("settings", new JSONObject().put("rules", new JSONArray()
-                    .put(new JSONObject().put("qType", "1,28").put("action", "hijack")
-                        .put("domain", new JSONArray(policy.catalog.russianDomains())))
-                    // NODATA for Russian HTTPS/SVCB and other record types: clients
-                    // can use A/AAAA without exposing arbitrary DNS queries.
-                    .put(new JSONObject().put("action", "return").put("rCode", 0)
-                        .put("domain", new JSONArray(policy.catalog.russianDomains())))
-                    .put(new JSONObject().put("action", "return").put("rCode", 5)))));
+            .put(dnsOutbound(policy, true));
         var routes = new JSONArray().put(taggedRoute("dns-domestic", "direct"))
             .put(taggedRoute("dns-query", "blocked"))
             .put(new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("tun"))
@@ -471,8 +467,8 @@ final class Xray {
         routes.put(new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("tun"))
             .put("port", "853").put("outboundTag", "blocked"));
         routes.put(new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("tun"))
-            .put("domain", new JSONArray().put("domain:dot.dns.yandex.net")
-                .put("domain:dns.google").put("domain:cloudflare-dns.com").put("domain:dns.quad9.net"))
+            .put("domain", new JSONArray(RoutePolicy.PUBLIC_DNS_DOMAINS.stream()
+                .map(host -> "domain:" + host).collect(java.util.stream.Collectors.toList())))
             .put("outboundTag", "blocked"));
         var user = policy.effectiveRules(true);
         for (int i = 0; i < user.length(); i++) routes.put(user.get(i));
@@ -483,14 +479,34 @@ final class Xray {
             .put("log", new JSONObject().put("loglevel", "none").put("access", "none").put("error", "none"));
     }
 
-    private static JSONObject dnsOutbound(RoutePolicy.Dns dns) throws JSONException {
-        // A/AAAA use DoH via the internal DNS client. Other types go to the same resolver over TCP inside VLESS.
-        var rules = new JSONArray().put(new JSONObject().put("qType", "1,28").put("action", "hijack"))
-            .put(new JSONObject().put("action", "direct"));
-        return new JSONObject().put("tag", "dns-out").put("protocol", "dns")
-            .put("settings", new JSONObject().put("rewriteNetwork", "tcp").put("rewriteAddress", dns.address)
-                .put("rewritePort", 53).put("rules", rules))
-            .put("streamSettings", new JSONObject().put("sockopt", new JSONObject().put("dialerProxy", "vpn")));
+    private static JSONObject dnsOutbound(RoutePolicy policy, boolean guarding) throws JSONException {
+        var rules = new JSONArray();
+        if (!policy.catalog.blockDomains().isEmpty()) rules.put(new JSONObject().put("action", "return")
+            .put("rCode", 5).put("domain", new JSONArray(policy.catalog.blockMatchers())));
+        if (!policy.catalog.proxyDomains().isEmpty()) {
+            var proxyRule = new JSONObject().put("action", guarding ? "return" : "direct")
+                .put("domain", new JSONArray(policy.catalog.proxyMatchers()));
+            if (guarding) proxyRule.put("rCode", 5);
+            rules.put(proxyRule);
+        }
+        if (guarding) {
+            rules.put(new JSONObject().put("qType", "1,28").put("action", "hijack")
+                .put("domain", new JSONArray(policy.catalog.russianDomains())));
+        } else {
+            rules.put(new JSONObject().put("qType", "1,28").put("action", "hijack"));
+        }
+        // Built-in DNS supports A/AAAA; do not send domestic HTTPS/SVCB hints abroad.
+        rules.put(new JSONObject().put("action", "return").put("rCode", 0)
+            .put("domain", new JSONArray(policy.catalog.russianDomains())));
+        var settings = new JSONObject().put("rules", rules);
+        var outbound = new JSONObject().put("tag", "dns-out").put("protocol", "dns").put("settings", settings);
+        if (guarding) rules.put(new JSONObject().put("action", "return").put("rCode", 5));
+        else {
+            rules.put(new JSONObject().put("action", "direct"));
+            settings.put("rewriteNetwork", "tcp").put("rewriteAddress", policy.dns.address).put("rewritePort", 53);
+            outbound.put("streamSettings", new JSONObject().put("sockopt", new JSONObject().put("dialerProxy", "vpn")));
+        }
+        return outbound;
     }
 
     static JSONObject preflightConfig(ResolvedServer server, int port, String password) throws JSONException {
