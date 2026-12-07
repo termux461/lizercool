@@ -139,9 +139,10 @@ public final class SubscriptionAudit {
             .put(new JSONObject().put("tag", "deny").put("protocol", "blackhole")))
             .put("routing", new JSONObject().put("rules", new JSONArray()
                 .put(new JSONObject().put("type", "field").put("domain", new JSONArray().put("full:blocked.ru")).put("outboundTag", "deny"))
-                .put(new JSONObject().put("type", "field").put("domain", new JSONArray().put("domain:yandex.ru").put("full:ya.ru")).put("outboundTag", "ru-direct"))
+                .put(new JSONObject().put("type", "field").put("domain", new JSONArray().put("domain:yandex.ru").put("full:ya.ru").put("geosite:unknown-fixture")).put("outboundTag", "ru-direct"))
                 .put(new JSONObject().put("type", "field").put("ip", new JSONArray().put("93.158.134.0/24")).put("outboundTag", "ru-direct"))
-                .put(new JSONObject().put("type", "field").put("domain", new JSONArray().put("domain:example.org")).put("port", "443").put("outboundTag", "ru-direct"))));
+                .put(new JSONObject().put("type", "field").put("domain", new JSONArray().put("domain:example.org")).put("port", "443").put("outboundTag", "ru-direct"))
+                .put(new JSONObject().put("type", "field").put("ip", new JSONArray().put("0.0.0.0/0").put("::/0")).put("outboundTag", "proxy"))));
         var providerServer = Xray.parseServers(providerDoc.toString()).get(0);
         check(providerServer.routing().partial() && providerServer.routing().rules().size() == 3,
             "Only safe destination rules imported, conditional rule is not broadened");
@@ -150,7 +151,9 @@ public final class SubscriptionAudit {
         check(importedProviderRules.getJSONObject(0).getString("outboundTag").equals("blocked")
             && importedProviderRules.getJSONObject(1).getJSONArray("domain").getString(1).equals("full:ya.ru")
             && importedProviderRules.getJSONObject(2).getJSONArray("ip").getString(0).equals("93.158.134.0/24")
-            && !importedProviderRules.toString().contains("domain:example.org"), "Provider tags and priority survive Kill Switch");
+            && !importedProviderRules.toString().contains("domain:example.org")
+            && !importedProviderRules.toString().contains("geosite:unknown-fixture")
+            && !importedProviderRules.toString().contains("0.0.0.0/0"), "Provider tags and priority survive Kill Switch; unsupported direct alternative cannot erase known names");
         check(providerPolicy.withCatalog(RoutePolicy.Catalog.bundled()).provider.equals(providerServer.routing()),
             "API refresh must not erase subscription routing");
         var unknownRestriction = new RoutePolicy.ProviderRouting(providerServer.routing().rules(), true, true);
@@ -236,6 +239,9 @@ public final class SubscriptionAudit {
                 && localRules.getJSONObject(5).getJSONArray("domain").toString().contains("domain:ru")
                 && localRules.getJSONObject(7).getJSONArray("domain").getString(0).equals("full:example.com"),
                 "Mandatory Russian rules precede local overrides");
+            check(config.getJSONArray("outbounds").getJSONObject(1).getJSONObject("streamSettings")
+                .getJSONObject("sockopt").getString("domainStrategy").equals("ForceIP"),
+                "Named direct traffic uses internal split DNS in online profile too");
             var dnsOut = config.getJSONArray("outbounds").getJSONObject(2);
             check(dnsOut.getJSONObject("settings").getJSONArray("rules").getJSONObject(0).getString("qType").equals("1,28")
                 && dnsOut.getJSONObject("settings").getJSONArray("rules").getJSONObject(1).getInt("rCode") == 0

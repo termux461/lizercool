@@ -311,7 +311,14 @@ final class RoutePolicy {
             String network = rule.optString("network");
             if (!network.isEmpty() && !network.equals("tcp,udp") && !network.equals("udp,tcp")) simple = false;
             if (rule.has("type") && !rule.optString("type").equals("field")) simple = false;
-            if (domains == null && ips == null && simple && tag.equals("vpn") && i == input.length()-1) continue;
+            // A trailing universal VPN rule is the subscription's fallback,
+            // not an explicit override of locally mandatory RU/LAN routes.
+            if (simple && tag.equals("vpn") && i == input.length()-1 && domains == null) {
+                if (ips == null) continue;
+                var all = new HashSet<String>();
+                for (int k = 0; k < ips.length(); k++) all.add(ips.getString(k));
+                if (all.equals(new HashSet<>(Arrays.asList("0.0.0.0/0", "::/0")))) continue;
+            }
             if (!simple || (domains == null) == (ips == null)) {
                 partial = true;
                 if (!tag.equals("direct")) restrictiveUnsupported = true;
@@ -355,14 +362,19 @@ final class RoutePolicy {
                             addresses.add(address(value));
                         }
                     }
-                } catch (IllegalArgumentException invalid) { usable = false; break; }
+                } catch (IllegalArgumentException invalid) {
+                    partial = true;
+                    // Entries within a domain/IP list are OR alternatives.
+                    // Keep known DIRECT entries; dropping one only narrows the rule.
+                    // Never silently discard an unsupported restrictive alternative.
+                    if (!tag.equals("direct")) { usable = false; break; }
+                }
             }
             if (!usable) {
-                partial = true;
-                if (!tag.equals("direct")) restrictiveUnsupported = true;
+                restrictiveUnsupported = true;
                 continue;
             }
-            rules.add(new ProviderRule(tag, names, addresses));
+            if (!names.isEmpty() || !addresses.isEmpty()) rules.add(new ProviderRule(tag, names, addresses));
         }
         return new ProviderRouting(rules, partial, restrictiveUnsupported);
     }
