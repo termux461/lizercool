@@ -252,7 +252,7 @@ final class SessionStore {
         return RoutePolicy.Catalog.bundled();
     }
 
-    static final long CATALOG_INTERVAL_MS = 24 * 60 * 60_000L;
+    static final long CATALOG_INTERVAL_MS = 6 * 60 * 60_000L;
 
     long catalogDelay(long now) {
         long checked = prefs.getLong("routing_catalog_checked", 0);

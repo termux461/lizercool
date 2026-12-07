@@ -396,8 +396,10 @@ final class Xray {
             .put(healthProbeRoute())
             .put(new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("probe"))
                 .put("outboundTag", "blocked"));
-        JSONArray user = policy.xrayRules();
+        JSONArray user = policy.effectiveRules(false);
         for (int i = 0; i < user.length(); i++) routes.put(user.get(i));
+        // Internal DNS tags precede all destination-based routes.
+        routes = domesticDnsRoute(routes);
         var hosts = new JSONObject(server.hosts().toString());
         if (!policy.dns.dohHost.equals(policy.dns.address)) {
             var resolverHost = "full:" + policy.dns.dohHost;
@@ -406,8 +408,78 @@ final class Xray {
         return new JSONObject().put("env", new JSONObject().put("xray.tun.fd", Integer.toString(fd)))
             .put("inbounds", inbounds).put("outbounds", outbounds)
             .put("routing", new JSONObject().put("domainStrategy", "AsIs").put("rules", routes))
-            .put("dns", new JSONObject().put("tag", "dns-query").put("hosts", hosts)
-                .put("servers", new JSONArray().put(policy.dns.dohUrl())))
+            .put("dns", splitDns(policy, hosts))
+            .put("log", new JSONObject().put("loglevel", "none").put("access", "none").put("error", "none"));
+    }
+
+    private static final String DOMESTIC_HOST = "common.dot.dns.yandex.net";
+
+    private static JSONObject splitDns(RoutePolicy policy, JSONObject hosts) throws JSONException {
+        hosts.put("full:" + DOMESTIC_HOST, new JSONArray().put("77.88.8.8").put("77.88.8.1"));
+        return new JSONObject().put("tag", "dns-query").put("hosts", hosts)
+            .put("disableFallbackIfMatch", true)
+            .put("servers", new JSONArray().put(policy.dns.dohUrl())
+                .put(new JSONObject().put("address", "https://" + DOMESTIC_HOST + "/dns-query")
+                    .put("tag", "dns-domestic").put("skipFallback", true)
+                    .put("domains", new JSONArray(policy.catalog.russianDomains()))));
+    }
+
+    private static JSONObject taggedRoute(String inbound, String outbound) throws JSONException {
+        return new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put(inbound))
+            .put("outboundTag", outbound);
+    }
+
+    private static JSONArray domesticDnsRoute(JSONArray existing) throws JSONException {
+        var routes = new JSONArray().put(taggedRoute("dns-domestic", "direct"));
+        for (int i = 0; i < existing.length(); i++) routes.put(existing.get(i));
+        return routes;
+    }
+
+    // No remote outbound in the disconnected guard. During preflight the optional
+    // VPN outbound is reachable ONLY by the authenticated loopback health probe.
+    static JSONObject guardConfig(RoutePolicy policy, int fd, ResolvedServer probe, int port, String password) throws JSONException {
+        var gateways = new JSONArray().put("10.77.0.1/30").put("fd77::1/126");
+        var tun = new JSONObject().put("tag", "tun").put("protocol", "tun")
+            .put("settings", new JSONObject().put("name", "lizercool0").put("mtu", 1400).put("gateway", gateways))
+            .put("sniffing", new JSONObject().put("enabled", true).put("routeOnly", false)
+                .put("destOverride", new JSONArray().put("http").put("tls").put("quic")));
+        var inbounds = new JSONArray().put(tun);
+        var outbounds = new JSONArray().put(new JSONObject().put("tag", "blocked").put("protocol", "blackhole"))
+            .put(new JSONObject().put("tag", "direct").put("protocol", "freedom")
+                .put("streamSettings", new JSONObject().put("sockopt", new JSONObject().put("domainStrategy", "ForceIP"))))
+            .put(new JSONObject().put("tag", "dns-out").put("protocol", "dns")
+                .put("settings", new JSONObject().put("rules", new JSONArray()
+                    .put(new JSONObject().put("qType", "1,28").put("action", "hijack")
+                        .put("domain", new JSONArray(policy.catalog.russianDomains())))
+                    // NODATA for Russian HTTPS/SVCB and other record types: clients
+                    // can use A/AAAA without exposing arbitrary DNS queries.
+                    .put(new JSONObject().put("action", "return").put("rCode", 0)
+                        .put("domain", new JSONArray(policy.catalog.russianDomains())))
+                    .put(new JSONObject().put("action", "return").put("rCode", 5)))));
+        var routes = new JSONArray().put(taggedRoute("dns-domestic", "direct"))
+            .put(taggedRoute("dns-query", "blocked"))
+            .put(new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("tun"))
+                .put("port", "53").put("outboundTag", "dns-out"));
+        if (probe != null) {
+            inbounds.put(probeInbound(port, new JSONArray().put(new JSONObject().put("user", probeUser(0)).put("pass", password))));
+            outbounds.put(probe.outbound());
+            routes.put(healthProbeRoute()).put(taggedRoute("probe", "blocked"));
+        }
+        // Only the internal tagged DNS client may reach the domestic resolver.
+        // Prevent app traffic to common encrypted resolver endpoints from using
+        // the broad Russian suffix/LAN exceptions while the VPN is unavailable.
+        routes.put(new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("tun"))
+            .put("port", "853").put("outboundTag", "blocked"));
+        routes.put(new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("tun"))
+            .put("domain", new JSONArray().put("domain:dot.dns.yandex.net")
+                .put("domain:dns.google").put("domain:cloudflare-dns.com").put("domain:dns.quad9.net"))
+            .put("outboundTag", "blocked"));
+        var user = policy.effectiveRules(true);
+        for (int i = 0; i < user.length(); i++) routes.put(user.get(i));
+        return new JSONObject().put("env", new JSONObject().put("xray.tun.fd", Integer.toString(fd)))
+            .put("inbounds", inbounds).put("outbounds", outbounds)
+            .put("routing", new JSONObject().put("domainStrategy", "AsIs").put("rules", routes))
+            .put("dns", splitDns(policy, probe == null ? new JSONObject() : new JSONObject(probe.hosts().toString())))
             .put("log", new JSONObject().put("loglevel", "none").put("access", "none").put("error", "none"));
     }
 

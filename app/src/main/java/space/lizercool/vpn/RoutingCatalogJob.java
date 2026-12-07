@@ -74,7 +74,10 @@ public final class RoutingCatalogJob extends JobService {
         if (store.catalogDelay(System.currentTimeMillis()) > 0) return Result.COMPLETE;
         try {
             String raw = LizercoolApi.routingCatalog(cookie);
-            if (!Thread.currentThread().isInterrupted()) store.acceptCatalogForSession(cookie, raw, System.currentTimeMillis());
+            if (!Thread.currentThread().isInterrupted()) {
+                store.acceptCatalogForSession(cookie, raw, System.currentTimeMillis());
+                TunnelService.catalogChanged();
+            }
             return Result.COMPLETE;
         } catch (LizercoolApi.Failure error) {
             if (error.code != 401) return Result.RETRY;

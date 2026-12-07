@@ -2,6 +2,7 @@
 import argparse
 import fcntl
 import json
+import ipaddress
 import os
 from pathlib import Path
 import re
@@ -93,7 +94,70 @@ def atomic_json(path, value):
             Path(temp.name).unlink(missing_ok=True)
 
 
-def update(output, revision_floor=0, allow_route_removal=False):
+DENIED_DIRECT_CIDRS = tuple(ipaddress.ip_network(cidr) for cidr in (
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.88.99.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/3",
+    "2001::/23",
+    "2001:db8::/32",
+    "2002::/16",
+    "3fff::/20",
+    "1.1.1.1/32",
+    "1.0.0.1/32",
+    "8.8.8.8/32",
+    "8.8.4.4/32",
+    "9.9.9.9/32",
+    "149.112.112.112/32",
+    "77.88.8.8/32",
+    "77.88.8.1/32",
+    "77.88.8.88/32",
+    "77.88.8.2/32",
+    "77.88.8.7/32",
+    "77.88.8.3/32",
+    "2606:4700:4700::/48",
+    "2001:4860:4860::/48",
+    "2620:fe::/48",
+    "2a02:6b8::feed:0ff/128",
+    "2a02:6b8:0:1::feed:0ff/128",
+    "2a02:6b8::feed:bad/128",
+    "2a02:6b8:0:1::feed:bad/128",
+    "2a02:6b8::feed:a11/128",
+    "2a02:6b8:0:1::feed:a11/128",
+))
+
+
+def reviewed_cidrs(values):
+    """Only explicitly reviewed, globally routed, dedicated service prefixes."""
+    if not isinstance(values, list) or len(values) > 1024:
+        raise ValueError("Invalid direct CIDR list")
+    result = set()
+    for value in values:
+        if not isinstance(value, str) or "/" not in value:
+            raise ValueError("CIDR prefix required")
+        network = ipaddress.ip_network(value, strict=True)
+        if (network.prefixlen < (16 if network.version == 4 else 32)
+                or not network.is_global or network.is_multicast
+                or not network.network_address.is_global or not network.broadcast_address.is_global
+                or (network.version == 6 and not network.subnet_of(ipaddress.ip_network("2000::/3")))
+                or any(network.version == denied.version and network.overlaps(denied)
+                       for denied in DENIED_DIRECT_CIDRS)):
+            raise ValueError("Unsafe direct CIDR: " + value)
+        result.add(str(network))
+    return sorted(result)
+
+
+def update(output, revision_floor=0, allow_route_removal=False, direct_cidrs=None):
     seed = read_json(Path(__file__).with_name("seed.json"))["services"]
     state_path = output.with_suffix(".state.json")
     with output.with_suffix(".lock").open("a") as lock:
@@ -118,6 +182,9 @@ def update(output, revision_floor=0, allow_route_removal=False):
             raise ValueError("Oversized IPList response")
         source = json.loads(raw)
         catalog = build(source, seed)
+        # Keep the previous reviewed list if no explicit replacement was supplied.
+        catalog["directCidrs"] = reviewed_cidrs(previous.get("directCidrs", []) if direct_cidrs is None
+            else json.loads(direct_cidrs.read_text(encoding="utf-8")))
         portals = len(source)
         entries = sum(map(len, source.values()))
         if (portals < MIN_PORTALS or portals * 4 < state.get("portals", 0) * 3
@@ -126,7 +193,7 @@ def update(output, revision_floor=0, allow_route_removal=False):
 
         if previous and not allow_route_removal:
             groups = {"domains": catalog["domains"], **catalog["serviceDomains"]}
-            old_groups = {"domains": previous["domains"], **previous["serviceDomains"]}
+            old_groups = {"domains": previous.get("domains", []), **previous.get("serviceDomains", {})}
             for group, old in old_groups.items():
                 roots = set(groups.get(group, [])) | set(seed.get(group, []))
                 retained = sum(not roots.isdisjoint(suffixes(host)) for host in old)
@@ -156,5 +223,6 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--revision-floor", type=int, default=0, help="Last published revision if restoring without backups")
     parser.add_argument("--allow-route-removal", action="store_true", help="Approve a reviewed reduction of published routes")
+    parser.add_argument("--direct-cidrs", type=Path, help="JSON array of manually reviewed dedicated Russian service CIDRs")
     args = parser.parse_args()
-    update(args.output, args.revision_floor, args.allow_route_removal)
+    update(args.output, args.revision_floor, args.allow_route_removal, args.direct_cidrs)

@@ -39,17 +39,33 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Prepare SDK and libXray
+      - name: Validate release version
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          [[ "$VERSION" =~ ^(0|[1-9][0-9]{0,8})([.](0|[1-9][0-9]{0,8})){2}$ ]]
-          [[ "$VERSION" == "$(awk -F= '$1 == "versionName" {print $2}' version.properties)" ]]
+          actual=$(awk -F= '$1 == "versionName" {print $2}' version.properties)
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]{0,8})([.](0|[1-9][0-9]{0,8})){2}$ ]]; then
+            echo "::error::Invalid version input; expected MAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          if [[ "$VERSION" != "$actual" ]]; then
+            echo "::error::Requested version $VERSION does not match main version $actual. Merge the correct version before publishing."
+            exit 1
+          fi
+      - name: Prepare SDK and libXray
+        run: |
           if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" || ! -x "$ANDROID_HOME/build-tools/35.0.0/aapt2" ]]; then
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0'
           fi
           ./tools/fetch-xray.sh
           ./tools/fetch-xray.sh --verify
+      - name: Run host and routing tests before signing
+        run: |
+          ./tools/test-handoff.sh
+          ./tools/test-json.sh
+          python3 -m venv "$RUNNER_TEMP/routing-tests"
+          "$RUNNER_TEMP/routing-tests/bin/python" -m pip install 'fastapi==0.115.12' 'httpx==0.28.1'
+          "$RUNNER_TEMP/routing-tests/bin/python" -m unittest server.routing.test_update server.routing.test_api -v
       - name: Build and sign APKs
         env:
           VERSION: ${{ inputs.version }}

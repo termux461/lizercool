@@ -131,7 +131,7 @@ public final class ApiAudit {
                 || cached.xrayRules().toString().contains("domain:media.example.net")
                 || cached.xrayRules().toString().contains("domain:grs.dbankcloud.com")
                 || cached.xrayRules().toString().contains("domain:app.adjust.com")
-                || store.catalogDelay(now + 1) != 86_399_999L || store.catalogDelay(now + 86_400_000L) != 0
+                || store.catalogDelay(now + 1) != 21_599_999L || store.catalogDelay(now + 21_600_000L) != 0
                 || store.catalogDelay(now - 1) != 0) {
             throw new AssertionError("Restore the accepted catalog and expire the refresh interval");
         }
