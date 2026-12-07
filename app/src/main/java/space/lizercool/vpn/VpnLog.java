@@ -31,7 +31,16 @@ final class VpnLog {
         GUARD_STARTED("Защитное ядро запущено"),
         GUARD_FAILED("Защитное ядро не запустилось · полная блокировка"),
         PROVIDER_ROUTING("Маршрутизация из подписки обработана"),
-        PROVIDER_PARTIAL("Часть правил подписки не поддерживается · используются явные правила и каталог");
+        PROVIDER_PARTIAL("Часть правил подписки не поддерживается · используются явные правила и каталог"),
+        PROVIDER_EMPTY("Подписка не содержит импортируемых маршрутов"),
+        RU_TUN_HTTPS_OK("HTTPS ya.ru через TUN: получен ответ"),
+        RU_TUN_DNS("HTTPS ya.ru через TUN: ошибка DNS"),
+        RU_TUN_TLS("HTTPS ya.ru через TUN: ошибка TLS"),
+        RU_TUN_HTTPS_FAILED("HTTPS ya.ru через TUN: соединение не установлено"),
+        RU_PHYSICAL_OK("HTTPS ya.ru по физической сети: получен ответ"),
+        RU_PHYSICAL_DNS("HTTPS ya.ru по физической сети: ошибка DNS"),
+        RU_PHYSICAL_TLS("HTTPS ya.ru по физической сети: ошибка TLS"),
+        RU_PHYSICAL_FAILED("HTTPS ya.ru по физической сети: соединение не установлено");
 
         final String label;
         Event(String label) { this.label = label; }

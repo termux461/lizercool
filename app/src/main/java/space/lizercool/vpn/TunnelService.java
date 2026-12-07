@@ -495,7 +495,8 @@ public final class TunnelService extends VpnService {
             if (fingerprint.isEmpty()) store.selectedServer(session, server.fingerprint());
             if (confirmed != null) {
                 lastProvider = server.routing();
-                if (routingChanged || !authorized) VpnLog.add(lastProvider.partial() ? VpnLog.Event.PROVIDER_PARTIAL : VpnLog.Event.PROVIDER_ROUTING);
+                if (routingChanged || !authorized) VpnLog.add(lastProvider.partial() ? VpnLog.Event.PROVIDER_PARTIAL :
+                    lastProvider.rules().isEmpty() ? VpnLog.Event.PROVIDER_EMPTY : VpnLog.Event.PROVIDER_ROUTING);
             }
             current = new Request(server, server.fingerprint(), current.policy.withProvider(lastProvider), next, session);
             activeServer = server;
@@ -1017,10 +1018,12 @@ public final class TunnelService extends VpnService {
             if (++healthFailures < 2) healthTimer = schedule(() -> checkHealth(probe), 1_000);
             else retryCore(probe.path, "DNS через туннель недоступен");
         } else if (ready) {
+            boolean firstConnected = state != State.CONNECTED;
             healthFailures = 0;
             reconnecting = false;
             handoff.connected(probe.path);
             update(State.CONNECTED);
+            if (firstConnected) diagnoseDomesticHttps(probe);
             healthTimer = schedule(() -> checkHealth(probe), HEALTH_INTERVAL_MS);
             reconcile();
         } else if ((!(current.policy.killSwitch || systemAlwaysOn()) || state != State.CONNECTED) && ++healthFailures < 2) {
@@ -1028,6 +1031,49 @@ public final class TunnelService extends VpnService {
         } else {
             retryCore(probe.path, NODE_UNAVAILABLE);
         }
+    }
+
+    // Only a fixed public endpoint; no browsing history, URLs from users, or credentials.
+    // Do not use the forced-VPN health proxy for this test.
+    private void diagnoseDomesticHttps(Health probe) {
+        Network vpn = networkManager.getActiveNetwork();
+        Network physical = probe.path.network();
+        if (vpn == null || !routesInstalled(vpn)) return;
+        peerDnsIo.execute(() -> {
+            if (probe.cancellation.cancelled()) return;
+            VpnLog.Event tunnelResult = domesticHttps(vpn, false);
+            if (probe.cancellation.cancelled()) return;
+            VpnLog.Event physicalResult = domesticHttps(physical, true);
+            execute(() -> {
+                if (disposed || health != probe || stopQueued || state != State.CONNECTED) return;
+                VpnLog.add(tunnelResult);
+                VpnLog.add(physicalResult);
+            });
+        });
+    }
+
+    private static VpnLog.Event domesticHttps(Network network, boolean physical) {
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) network.openConnection(new URL("https://ya.ru/"), java.net.Proxy.NO_PROXY);
+            c.setInstanceFollowRedirects(false);
+            c.setUseCaches(false);
+            c.setConnectTimeout(4500);
+            c.setReadTimeout(4500);
+            c.setRequestMethod("HEAD");
+            int status = c.getResponseCode();
+            if (status >= 100 && status <= 599)
+                return physical ? VpnLog.Event.RU_PHYSICAL_OK : VpnLog.Event.RU_TUN_HTTPS_OK;
+        } catch (java.net.UnknownHostException failure) {
+            return physical ? VpnLog.Event.RU_PHYSICAL_DNS : VpnLog.Event.RU_TUN_DNS;
+        } catch (javax.net.ssl.SSLException failure) {
+            return physical ? VpnLog.Event.RU_PHYSICAL_TLS : VpnLog.Event.RU_TUN_TLS;
+        } catch (IOException | RuntimeException failure) {
+            // Do not expose raw exception messages; they can contain addresses.
+        } finally {
+            if (c != null) c.disconnect();
+        }
+        return physical ? VpnLog.Event.RU_PHYSICAL_FAILED : VpnLog.Event.RU_TUN_HTTPS_FAILED;
     }
 
     private static boolean isPreferred(NetworkCapabilities caps) {
