@@ -449,8 +449,13 @@ final class Xray {
                 .put("streamSettings", new JSONObject().put("sockopt", new JSONObject().put("domainStrategy", "ForceIP"))))
             .put(new JSONObject().put("tag", "dns-out").put("protocol", "dns")
                 .put("settings", new JSONObject().put("rules", new JSONArray()
-                    .put(new JSONObject().put("qType", "1,28").put("action", "hijack"))
-                    .put(new JSONObject().put("action", "return").put("rCode", 0)))));
+                    .put(new JSONObject().put("qType", "1,28").put("action", "hijack")
+                        .put("domain", new JSONArray(policy.catalog.russianDomains())))
+                    // NODATA for Russian HTTPS/SVCB and other record types: clients
+                    // can use A/AAAA without exposing arbitrary DNS queries.
+                    .put(new JSONObject().put("action", "return").put("rCode", 0)
+                        .put("domain", new JSONArray(policy.catalog.russianDomains())))
+                    .put(new JSONObject().put("action", "return").put("rCode", 5)))));
         var routes = new JSONArray().put(taggedRoute("dns-domestic", "direct"))
             .put(taggedRoute("dns-query", "blocked"))
             .put(new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("tun"))
@@ -460,6 +465,15 @@ final class Xray {
             outbounds.put(probe.outbound());
             routes.put(healthProbeRoute()).put(taggedRoute("probe", "blocked"));
         }
+        // Only the internal tagged DNS client may reach the domestic resolver.
+        // Prevent app traffic to common encrypted resolver endpoints from using
+        // the broad Russian suffix/LAN exceptions while the VPN is unavailable.
+        routes.put(new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("tun"))
+            .put("port", "853").put("outboundTag", "blocked"));
+        routes.put(new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("tun"))
+            .put("domain", new JSONArray().put("domain:dot.dns.yandex.net")
+                .put("domain:dns.google").put("domain:cloudflare-dns.com").put("domain:dns.quad9.net"))
+            .put("outboundTag", "blocked"));
         var user = policy.effectiveRules(true);
         for (int i = 0; i < user.length(); i++) routes.put(user.get(i));
         return new JSONObject().put("env", new JSONObject().put("xray.tun.fd", Integer.toString(fd)))

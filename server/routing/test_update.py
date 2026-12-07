@@ -54,9 +54,11 @@ class CatalogTest(unittest.TestCase):
             self.assertEqual(output.read_bytes(), previous)
 
     def test_reviewed_cidrs(self):
-        self.assertEqual(update.reviewed_cidrs(["8.8.8.8/32", "8.8.8.8/32"]), ["8.8.8.8/32"])
+        self.assertEqual(update.reviewed_cidrs(["93.158.134.0/24", "93.158.134.0/24"]), ["93.158.134.0/24"])
         for invalid in ["0.0.0.0/0", "::/0", "10.0.0.0/8", "192.168.0.0/16",
-                        "8.8.8.8", "8.8.8.9/24", "224.0.0.0/16"]:
+                        "93.158.134.1/24", "224.0.0.0/16", "8.8.8.8/32", "8.8.0.0/16",
+                        "77.88.8.0/24", "100.64.0.0/16", "2001:db8::/32", "fc00::/32",
+                        "2606:4700:4700::/48", "64:ff9b::/96"]:
             with self.assertRaises(ValueError):
                 update.reviewed_cidrs([invalid])
 

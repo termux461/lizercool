@@ -94,6 +94,49 @@ def atomic_json(path, value):
             Path(temp.name).unlink(missing_ok=True)
 
 
+DENIED_DIRECT_CIDRS = tuple(ipaddress.ip_network(cidr) for cidr in (
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.88.99.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/3",
+    "2001::/23",
+    "2001:db8::/32",
+    "2002::/16",
+    "3fff::/20",
+    "1.1.1.1/32",
+    "1.0.0.1/32",
+    "8.8.8.8/32",
+    "8.8.4.4/32",
+    "9.9.9.9/32",
+    "149.112.112.112/32",
+    "77.88.8.8/32",
+    "77.88.8.1/32",
+    "77.88.8.88/32",
+    "77.88.8.2/32",
+    "77.88.8.7/32",
+    "77.88.8.3/32",
+    "2606:4700:4700::/48",
+    "2001:4860:4860::/48",
+    "2620:fe::/48",
+    "2a02:6b8::feed:0ff/128",
+    "2a02:6b8:0:1::feed:0ff/128",
+    "2a02:6b8::feed:bad/128",
+    "2a02:6b8:0:1::feed:bad/128",
+    "2a02:6b8::feed:a11/128",
+    "2a02:6b8:0:1::feed:a11/128",
+))
+
+
 def reviewed_cidrs(values):
     """Only explicitly reviewed, globally routed, dedicated service prefixes."""
     if not isinstance(values, list) or len(values) > 1024:
@@ -105,7 +148,10 @@ def reviewed_cidrs(values):
         network = ipaddress.ip_network(value, strict=True)
         if (network.prefixlen < (16 if network.version == 4 else 32)
                 or not network.is_global or network.is_multicast
-                or not network.network_address.is_global or not network.broadcast_address.is_global):
+                or not network.network_address.is_global or not network.broadcast_address.is_global
+                or (network.version == 6 and not network.subnet_of(ipaddress.ip_network("2000::/3")))
+                or any(network.version == denied.version and network.overlaps(denied)
+                       for denied in DENIED_DIRECT_CIDRS)):
             raise ValueError("Unsafe direct CIDR: " + value)
         result.add(str(network))
     return sorted(result)

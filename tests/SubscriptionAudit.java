@@ -137,14 +137,18 @@ public final class SubscriptionAudit {
         var profiles = new JSONObject();
         for (var service : RoutePolicy.Service.values()) profiles.put(service.name(), new JSONArray(service.domains));
         var catalog = new JSONObject().put("schema", 1).put("revision", 1).put("services", profiles);
-        catalog.put("directCidrs", new JSONArray().put("8.8.8.8/32"));
+        catalog.put("directCidrs", new JSONArray().put("93.158.134.0/24"));
         var catalogPolicy = policy.withCatalog(RoutePolicy.Catalog.parse(catalog));
-        check(catalogPolicy.effectiveRules(true).toString().contains("8.8.8.8/32"), "Reviewed IP-only routes survive guard");
-        catalog.put("directCidrs", new JSONArray().put("0.0.0.0/0"));
-        try {
-            RoutePolicy.Catalog.parse(catalog);
-            throw new AssertionError("Default route must never enter direct CIDR allowlist");
-        } catch (org.json.JSONException expected) { /* rejected */ }
+        check(catalogPolicy.effectiveRules(true).toString().contains("93.158.134.0/24"), "Reviewed IP-only routes survive guard");
+        for (String denied : Arrays.asList("0.0.0.0/0", "::/0", "10.0.0.0/16", "127.0.0.0/16",
+                "100.64.0.0/16", "224.0.0.0/16", "8.8.8.8/32", "8.8.0.0/16", "77.88.8.0/24",
+                "93.158.134.1/24", "2001:db8::/32", "fc00::/32", "2606:4700:4700::/48", "64:ff9b::/96")) {
+            catalog.put("directCidrs", new JSONArray().put(denied));
+            try {
+                RoutePolicy.Catalog.parse(catalog);
+                throw new AssertionError("Unsafe direct CIDR: " + denied);
+            } catch (org.json.JSONException expected) { /* rejected */ }
+        }
         InetAddress ipv4 = InetAddress.getByName("192.0.2.10");
         InetAddress ipv6 = InetAddress.getByName("2001:db8::10");
         Xray.PeerLookup dualStack = host -> new InetAddress[]{ipv6, ipv4};
@@ -207,6 +211,12 @@ public final class SubscriptionAudit {
                 && guardRules.getJSONObject(1).getString("outboundTag").equals("blocked")
                 && guardRules.getJSONObject(guardRules.length()-1).getString("outboundTag").equals("blocked")
                 && !guardRules.toString().contains("full:example.com"), "Guard is default-deny, ignoring arbitrary user DIRECT rules");
+            var dnsGuardRules = guardOut.getJSONObject(2).getJSONObject("settings").getJSONArray("rules");
+            check(dnsGuardRules.getJSONObject(0).getJSONArray("domain").toString().contains("domain:ru")
+                && dnsGuardRules.getJSONObject(1).getInt("rCode") == 0
+                && dnsGuardRules.getJSONObject(2).getInt("rCode") == 5, "Guard DNS refuses non-RU and returns NODATA for RU non-address queries");
+            check(guardRules.getJSONObject(3).getString("port").equals("853")
+                && guardRules.getJSONObject(3).getString("outboundTag").equals("blocked"), "Guard blocks app DoT/DoQ");
             var checking = Xray.guardConfig(policy, 17, resolved, 18081, "fixture");
             check(checking.getJSONArray("outbounds").length() == 4
                 && checking.getJSONObject("routing").getJSONArray("rules").getJSONObject(3).getString("outboundTag").equals("vpn"),
