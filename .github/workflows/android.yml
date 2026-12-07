@@ -35,7 +35,7 @@ jobs:
       - name: Run host tests
         run: |
           ./tools/test-handoff.sh
-          ./tools/test-json.sh
+          bash ./tools/test-native-config.sh
       - name: Run routing API tests
         run: |
           python3 -m venv "$RUNNER_TEMP/routing-tests"

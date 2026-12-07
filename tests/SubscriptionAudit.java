@@ -194,6 +194,14 @@ public final class SubscriptionAudit {
         Xray.PeerLookup dualStack = host -> new InetAddress[]{ipv6, ipv4};
         checkNullXhttpExtra(xhttp, policy, dualStack, args.length == 1 ? Path.of(args[0]) : null);
         var resolvedProbe = Xray.resolveServer(results.get(0).outbound(), dualStack);
+        if (args.length == 1) {
+            var directory = Path.of(args[0]);
+            var resolvedProvider = Xray.resolveServer(providerServer.outbound(), dualStack);
+            Files.writeString(directory.resolve("provider-online.json"), Xray.config(resolvedProvider, providerPolicy, 17, 18081, "fixture").toString());
+            Files.writeString(directory.resolve("provider-guard.json"), Xray.guardConfig(providerPolicy, 17, null, 0, "").toString());
+            Files.writeString(directory.resolve("provider-preflight.json"), Xray.guardConfig(providerPolicy, 17, resolvedProvider, 18081, "fixture").toString());
+            Files.writeString(directory.resolve("provider-strict.json"), Xray.guardConfig(policy.withProvider(unknownRestriction), 17, null, 0, "").toString());
+        }
         var preflight = Xray.preflightConfig(resolvedProbe, 18081, "fixture");
         check(preflight.optJSONObject("env") == null && preflight.getJSONArray("inbounds").length() == 1
             && preflight.getJSONArray("inbounds").getJSONObject(0).getString("listen").equals("127.0.0.1"),
