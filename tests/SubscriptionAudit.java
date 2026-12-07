@@ -170,9 +170,13 @@ public final class SubscriptionAudit {
         conflict.getJSONObject("routing").put("rules", new JSONArray());
         expectRejected(new JSONArray().put(providerDoc).put(conflict).toString(), false);
         for (Object port : new Object[]{443.5, "443", 4_294_967_739L, 0, 65536}) {
-            var malformed = new JSONObject(raw.toString());
-            malformed.getJSONObject("settings").put("port", port);
-            expectRejected(new JSONObject().put("outbounds", new JSONArray().put(malformed)).toString(), false);
+            for (boolean legacy : new boolean[]{false, true}) {
+                var malformed = server("tcp", legacy);
+                var endpoint = malformed.getJSONObject("settings");
+                if (legacy) endpoint = endpoint.getJSONArray("vnext").getJSONObject(0);
+                endpoint.put("port", port);
+                expectRejected(new JSONObject().put("outbounds", new JSONArray().put(malformed)).toString(), false);
+            }
         }
         check(providerServer.routing().partial() && providerServer.routing().rules().size() == 3,
             "Only safe destination rules imported, conditional rule is not broadened");
