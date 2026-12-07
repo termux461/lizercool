@@ -166,6 +166,14 @@ public final class SubscriptionAudit {
                 .put(new JSONObject().put("type", "field").put("domain", new JSONArray().put("domain:example.org")).put("port", "443").put("outboundTag", "ru-direct"))
                 .put(new JSONObject().put("type", "field").put("ip", new JSONArray().put("0.0.0.0/0").put("::/0")).put("outboundTag", "proxy"))));
         var providerServer = Xray.parseServers(providerDoc.toString()).get(0);
+        var conflict = new JSONObject(providerDoc.toString());
+        conflict.getJSONObject("routing").put("rules", new JSONArray());
+        expectRejected(new JSONArray().put(providerDoc).put(conflict).toString(), false);
+        for (Object port : new Object[]{443.5, "443", 4_294_967_739L, 0, 65536}) {
+            var malformed = new JSONObject(raw.toString());
+            malformed.getJSONObject("settings").put("port", port);
+            expectRejected(new JSONObject().put("outbounds", new JSONArray().put(malformed)).toString(), false);
+        }
         check(providerServer.routing().partial() && providerServer.routing().rules().size() == 3,
             "Only safe destination rules imported, conditional rule is not broadened");
         var providerPolicy = policy.withProvider(providerServer.routing());
@@ -180,8 +188,9 @@ public final class SubscriptionAudit {
             "API refresh must not erase subscription routing");
         var unknownRestriction = new RoutePolicy.ProviderRouting(providerServer.routing().rules(), true, true);
         var strictGuard = policy.withProvider(unknownRestriction).effectiveRules(true);
-        check(strictGuard.length() == 1 && strictGuard.getJSONObject(0).getString("outboundTag").equals("blocked"),
-            "Unrecognized restrictive provider conditions fail closed during guard");
+        check(strictGuard.length() == 1 && strictGuard.getJSONObject(0).getString("outboundTag").equals("blocked")
+            && policy.withProvider(unknownRestriction).effectiveRules(false).toString().equals(strictGuard.toString()),
+            "Unrecognized restrictive provider conditions fail closed in both profiles");
         var profiles = new JSONObject();
         for (var service : RoutePolicy.Service.values()) profiles.put(service.name(), new JSONArray(service.domains));
         var catalog = new JSONObject().put("schema", 1).put("revision", 1).put("services", profiles);
@@ -226,6 +235,15 @@ public final class SubscriptionAudit {
             Files.writeString(directory.resolve("provider-guard.json"), Xray.guardConfig(providerPolicy, 17, null, 0, "").toString());
             Files.writeString(directory.resolve("provider-preflight.json"), Xray.guardConfig(providerPolicy, 17, resolvedProvider, 18081, "fixture").toString());
             Files.writeString(directory.resolve("provider-strict.json"), Xray.guardConfig(policy.withProvider(unknownRestriction), 17, null, 0, "").toString());
+            Files.writeString(directory.resolve("provider-strict-online.json"), Xray.config(resolvedProvider, policy.withProvider(unknownRestriction), 17, 18081, "fixture").toString());
+            var userDirect = policy.withSettings(java.util.Collections.singletonList(new RoutePolicy.Rule(
+                RoutePolicy.Kind.DOMAIN, "generic-extra.example.net", RoutePolicy.Action.DIRECT, true)), policy.fallback, policy.killSwitch, policy.dns);
+            var extraConfig = Xray.config(resolvedProvider, userDirect, 17, 18081, "fixture");
+            check(extraConfig.getJSONObject("dns").getJSONArray("servers").toString().contains("full:generic-extra.example.net")
+                && extraConfig.getJSONArray("outbounds").getJSONObject(2).getJSONObject("settings").getJSONArray("rules").toString().contains("full:generic-extra.example.net"),
+                "Online custom direct domain gets matching split DNS and DNS outbound classification");
+            check(!Xray.guardConfig(userDirect, 17, null, 0, "").getJSONObject("dns").toString().contains("generic-extra.example.net"),
+                "Guard DNS must not inherit arbitrary custom DIRECT exceptions");
         }
         var preflight = Xray.preflightConfig(resolvedProbe, 18081, "fixture");
         check(preflight.optJSONObject("env") == null && preflight.getJSONArray("inbounds").length() == 1

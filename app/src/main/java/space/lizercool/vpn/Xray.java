@@ -106,7 +106,7 @@ final class Xray {
 
     private static List<Server> parseDocuments(JSONArray documents, String retainFingerprint) throws JSONException, IOException {
         List<Server> servers = new ArrayList<>();
-        var configurations = new HashSet<String>();
+        var configurations = new java.util.HashMap<String, RoutePolicy.ProviderRouting>();
         boolean incomplete = false;
         for (int index = 0; index < documents.length(); index++) {
             JSONObject document = documents.getJSONObject(index);
@@ -116,7 +116,6 @@ final class Xray {
                 JSONObject outbound = outbounds.getJSONObject(i);
                 if (jsonString(outbound, "protocol").isEmpty()) throw new JSONException("Missing outbound protocol");
                 boolean full = servers.size() == MAX_SERVERS;
-                if (full && (retainFingerprint.isEmpty() || configurations.contains(retainFingerprint))) continue;
                 Server server = readOutbound(outbound, remarks, servers.size() + 1);
                 if (server == null) {
                     if (incompleteVless(outbound)) incomplete = true;
@@ -124,14 +123,21 @@ final class Xray {
                 }
                 server = new Server(server.name(), server.transport(), server.outbound(), server.fingerprint(),
                     server.countryCode(), RoutePolicy.importRouting(document, outbound));
-                if (full && !retainFingerprint.equals(server.fingerprint())) continue;
-                if (configurations.add(server.fingerprint())) {
-                    if (full) servers.set(MAX_SERVERS - 1, server);
-                    else servers.add(server);
+                // Same transport identity must not silently select between
+                // contradictory routing policies. Check even after the cap.
+                var previous = configurations.get(server.fingerprint());
+                if (previous != null) {
+                    if (!previous.equals(server.routing()))
+                        throw new SubscriptionFormat("В подписке конфликтуют правила одного сервера.");
+                    continue;
                 }
+                if (full && !retainFingerprint.equals(server.fingerprint())) continue;
+                if (full) servers.set(MAX_SERVERS - 1, server);
+                else servers.add(server);
+                configurations.put(server.fingerprint(), server.routing());
             }
         }
-        if (incomplete && (servers.isEmpty() || (!retainFingerprint.isEmpty() && !configurations.contains(retainFingerprint)))) {
+        if (incomplete && (servers.isEmpty() || (!retainFingerprint.isEmpty() && !configurations.containsKey(retainFingerprint)))) {
             throw new SubscriptionFormat("Remnawave вернул неполные данные серверов.");
         }
         if (servers.isEmpty()) throw noServers();
@@ -231,9 +237,10 @@ final class Xray {
             if (users == null || users.length() != 1) return false;
             user = users.optJSONObject(0);
         }
-        int port = endpoint.optInt("port");
+        Object value = endpoint.opt("port");
+        long port = value instanceof Integer || value instanceof Long ? ((Number) value).longValue() : -1;
         return user != null && !jsonString(endpoint, "address").trim().isEmpty()
-            && endpoint.opt("port") instanceof Number && port > 0 && port <= 65535
+            && port > 0 && port <= 65535
             && !jsonString(user, "id").trim().isEmpty();
     }
 
@@ -412,7 +419,7 @@ final class Xray {
         return new JSONObject().put("env", new JSONObject().put("xray.tun.fd", Integer.toString(fd)))
             .put("inbounds", inbounds).put("outbounds", outbounds)
             .put("routing", new JSONObject().put("domainStrategy", "AsIs").put("rules", routes))
-            .put("dns", splitDns(policy, hosts))
+            .put("dns", splitDns(policy, hosts, false))
             .put("log", new JSONObject().put("loglevel", "none").put("access", "none").put("error", "none"));
     }
 
@@ -432,26 +439,19 @@ final class Xray {
 
     private static final String DOMESTIC_HOST = "common.dot.dns.yandex.net";
 
-    private static JSONObject splitDns(RoutePolicy policy, JSONObject hosts) throws JSONException {
+    private static JSONObject splitDns(RoutePolicy policy, JSONObject hosts, boolean guarding) throws JSONException {
         hosts.put("full:" + DOMESTIC_HOST, new JSONArray().put("77.88.8.8").put("77.88.8.1"));
         var servers = new JSONArray().put(policy.dns.dohUrl());
-        for (var rule : policy.provider.rules()) {
-            var names = policy.providerDomains(rule);
-            if (names.isEmpty()) continue;
-            if (rule.tag().equals("blocked")) continue; // intercepted by the DNS outbound
-            boolean direct = rule.tag().equals("direct");
+        var effective = policy.effectiveDomainRules(guarding);
+        for (int i = 0; i < effective.length(); i++) {
+            var rule = effective.getJSONObject(i);
+            String tag = rule.getString("outboundTag");
+            if (tag.equals("blocked")) continue; // denied by DNS outbound and routing
+            boolean direct = tag.equals("direct");
             servers.put(new JSONObject().put("address", direct ? "https://" + DOMESTIC_HOST + "/dns-query" : policy.dns.dohUrl())
                 .put("tag", direct ? "dns-domestic" : "dns-query").put("skipFallback", true).put("finalQuery", true)
-                .put("domains", new JSONArray(names)));
+                .put("domains", rule.getJSONArray("domain")));
         }
-        var exceptions = new JSONArray(policy.catalog.proxyMatchers());
-        // Block rules are handled by the ordered DNS outbound rules, not static
-        // hosts, which would override an earlier explicit provider exception.
-        if (exceptions.length() != 0) servers.put(new JSONObject().put("address", policy.dns.dohUrl())
-            .put("tag", "dns-query").put("skipFallback", true).put("finalQuery", true).put("domains", exceptions));
-        servers.put(new JSONObject().put("address", "https://" + DOMESTIC_HOST + "/dns-query")
-            .put("tag", "dns-domestic").put("skipFallback", true).put("finalQuery", true)
-            .put("domains", new JSONArray(policy.catalog.russianDomains())));
         return new JSONObject().put("tag", "dns-query").put("hosts", hosts)
             .put("disableFallbackIfMatch", true).put("servers", servers);
     }
@@ -500,45 +500,29 @@ final class Xray {
         return new JSONObject().put("env", new JSONObject().put("xray.tun.fd", Integer.toString(fd)))
             .put("inbounds", inbounds).put("outbounds", outbounds)
             .put("routing", new JSONObject().put("domainStrategy", "AsIs").put("rules", routes))
-            .put("dns", splitDns(policy, probe == null ? new JSONObject() : new JSONObject(probe.hosts().toString())))
+            .put("dns", splitDns(policy, probe == null ? new JSONObject() : new JSONObject(probe.hosts().toString()), true))
             .put("log", new JSONObject().put("loglevel", "none").put("access", "none").put("error", "none"));
     }
 
     private static JSONObject dnsOutbound(RoutePolicy policy, boolean guarding) throws JSONException {
         var rules = new JSONArray();
-        if (guarding && policy.provider.restrictiveUnsupported())
+        if (policy.provider.restrictiveUnsupported())
             return new JSONObject().put("tag", "dns-out").put("protocol", "dns")
                 .put("settings", new JSONObject().put("rules", rules.put(new JSONObject().put("action", "return").put("rCode", 5))));
-        for (var rule : policy.provider.rules()) {
-            var names = policy.providerDomains(rule);
-            if (names.isEmpty()) continue;
-            boolean direct = rule.tag().equals("direct");
-            var domains = new JSONArray(names);
-            if (rule.tag().equals("blocked") || (guarding && !direct)) {
+        var effective = policy.effectiveDomainRules(guarding);
+        for (int i = 0; i < effective.length(); i++) {
+            var rule = effective.getJSONObject(i);
+            String tag = rule.getString("outboundTag");
+            var domains = rule.getJSONArray("domain");
+            if (tag.equals("blocked")) {
                 rules.put(new JSONObject().put("action", "return").put("rCode", 5).put("domain", domains));
             } else {
                 rules.put(new JSONObject().put("action", "hijack").put("qType", "1,28").put("domain", domains));
-                rules.put(new JSONObject().put("action", direct ? "return" : "direct").put("rCode", 0).put("domain", domains));
+                rules.put(new JSONObject().put("action", tag.equals("direct") ? "return" : "direct")
+                    .put("rCode", 0).put("domain", domains));
             }
         }
-        if (!policy.catalog.blockDomains().isEmpty()) rules.put(new JSONObject().put("action", "return")
-            .put("rCode", 5).put("domain", new JSONArray(policy.catalog.blockMatchers())));
-        if (!policy.catalog.proxyDomains().isEmpty()) {
-            var domains = new JSONArray(policy.catalog.proxyMatchers());
-            if (!guarding) rules.put(new JSONObject().put("action", "hijack").put("qType", "1,28").put("domain", domains));
-            var proxyRule = new JSONObject().put("action", guarding ? "return" : "direct").put("domain", domains);
-            if (guarding) proxyRule.put("rCode", 5);
-            rules.put(proxyRule);
-        }
-        if (guarding) {
-            rules.put(new JSONObject().put("qType", "1,28").put("action", "hijack")
-                .put("domain", new JSONArray(policy.catalog.russianDomains())));
-        } else {
-            rules.put(new JSONObject().put("qType", "1,28").put("action", "hijack"));
-        }
-        // Built-in DNS supports A/AAAA; do not send domestic HTTPS/SVCB hints abroad.
-        rules.put(new JSONObject().put("action", "return").put("rCode", 0)
-            .put("domain", new JSONArray(policy.catalog.russianDomains())));
+        if (!guarding) rules.put(new JSONObject().put("qType", "1,28").put("action", "hijack"));
         var settings = new JSONObject().put("rules", rules);
         var outbound = new JSONObject().put("tag", "dns-out").put("protocol", "dns").put("settings", settings);
         if (guarding) rules.put(new JSONObject().put("action", "return").put("rCode", 5));

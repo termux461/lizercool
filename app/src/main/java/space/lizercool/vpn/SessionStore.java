@@ -136,8 +136,19 @@ final class SessionStore {
         synchronized (SESSION_LOCK) {
             Session current = readSession();
             if (current.unavailable || (!current.cookie.isEmpty() && !current.cookie.equals(expected))) return false;
+            String sealed = prefs.getString("session", null);
+            String selected = prefs.getString("selectedServer", null);
+            String expiry = prefs.getString("subscriptionExpiresAt", null);
+            long refreshed = prefs.getLong("subscriptionRefreshedAt", 0);
+            SessionCatalog previous = latest;
             latest = null;
-            return withoutSubscriptionDates(prefs.edit().remove("session").remove("selectedServer")).commit();
+            if (withoutSubscriptionDates(prefs.edit().remove("session").remove("selectedServer")).commit()) return true;
+            // Android commit() can change the in-memory map even when disk
+            // persistence fails. Restore a consistent view and permit retry.
+            prefs.edit().putString("session", sealed).putString("selectedServer", selected)
+                .putString("subscriptionExpiresAt", expiry).putLong("subscriptionRefreshedAt", refreshed).apply();
+            latest = previous;
+            return false;
         }
     }
 

@@ -137,9 +137,15 @@ final class SubscriptionCheck {
             Result result = fetch(api, session, retainFingerprint);
             List<Observer> listeners;
             synchronized (SubscriptionCheck.class) { listeners = pending.remove(lookup); }
-            if (result.sessionExpired) store.recognizeRevokedSession(session);
-            else store.recordSubscription(session, result, retainFingerprint, listeners.stream().anyMatch(Observer::forceCatalog),
-                SystemClock.elapsedRealtime());
+            try {
+                if (result.sessionExpired) store.recognizeRevokedSession(session);
+                else store.recordSubscription(session, result, retainFingerprint, listeners.stream().anyMatch(Observer::forceCatalog),
+                    SystemClock.elapsedRealtime());
+            } catch (RuntimeException storageFailure) {
+                VpnLog.add(VpnLog.Event.WORKER_FAILED);
+            }
+            // Delivery of the authorization result is mandatory even when
+            // persisting the UI cache fails.
             try {
                 for (var observer : listeners) {
                     try { observer.callback.accept(result); }
@@ -150,7 +156,10 @@ final class SubscriptionCheck {
                     }
                 }
             } finally {
-                if (result.sessionExpired) store.clearSession(session);
+                if (result.sessionExpired) {
+                    try { store.clearSession(session); }
+                    catch (RuntimeException storageFailure) { VpnLog.add(VpnLog.Event.WORKER_FAILED); }
+                }
             }
         });
     }

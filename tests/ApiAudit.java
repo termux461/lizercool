@@ -127,6 +127,10 @@ public final class ApiAudit {
         if (store.catalogDelay(now) != 0) throw new AssertionError("Initial catalog fetch is due immediately");
         store.acceptCatalog(remote.toString(), now);
         var cached = new SessionStore(prefs).policy();
+        var revisedOnly = new JSONObject(remote.toString()).put("revision", 3);
+        if (!cached.catalog.sameRoutes(RoutePolicy.Catalog.parse(revisedOnly))
+                || cached.catalog.equals(RoutePolicy.Catalog.parse(revisedOnly)))
+            throw new AssertionError("Revision-only update preserves effective routes");
         if (cached.catalog.revision() != 2 || !cached.xrayRules().toString().contains("domain:images.habrastorage.org")
                 || cached.xrayRules().toString().contains("domain:media.example.net")
                 || cached.xrayRules().toString().contains("domain:grs.dbankcloud.com")

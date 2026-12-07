@@ -385,7 +385,9 @@ public final class TunnelService extends VpnService {
                 stopUnconfirmed("Подключение отменено");
                 return;
             }
-            lastProvider = connect.server == null ? RoutePolicy.ProviderRouting.EMPTY : connect.server.routing();
+            // The UI cache is not an authorization. Import direct exceptions
+            // only after a fresh verification of the selected subscription.
+            lastProvider = RoutePolicy.ProviderRouting.EMPTY;
             current = new Request(connect.server, connect.fingerprint, connect.policy.withProvider(lastProvider), connect.lease, connect.session);
             reconnecting = replacing;
             activeServer = connect.server;
@@ -417,7 +419,7 @@ public final class TunnelService extends VpnService {
             }
             if (!next.rules.equals(before.rules) || !next.services.equals(before.services)
                     || next.fallback != before.fallback || next.dns != before.dns
-                    || !next.catalog.equals(before.catalog)) {
+                    || !next.catalog.sameRoutes(before.catalog)) {
                 var running = handoff.running();
                 if (running != null) startCore(running);
                 else {
@@ -482,6 +484,13 @@ public final class TunnelService extends VpnService {
             }
         }
         AccessLease confirmed = serviceCheck && server != null ? result.confirmedLease(server.fingerprint(), now) : null;
+        if (confirmed != null && server.routing().restrictiveUnsupported()) {
+            String reason = "Подписка содержит неподдерживаемые ограничивающие правила";
+            if (current.policy.killSwitch || systemAlwaysOn())
+                blockTraffic(reason, new RoutePolicy.ProviderRouting(Collections.emptyList(), true, true));
+            else accessLost(reason);
+            return;
+        }
         boolean routingChanged = confirmed != null && !lastProvider.equals(server.routing());
         if (confirmed == null && current.lease != null && !current.lease.validAt(now)) {
             pauseForRenewal();
@@ -1175,10 +1184,17 @@ public final class TunnelService extends VpnService {
     }
 
     private void blockTraffic(String reason) {
+        blockTraffic(reason, RoutePolicy.ProviderRouting.EMPTY);
+    }
+
+    private void blockTraffic(String reason, RoutePolicy.ProviderRouting blockedPolicy) {
         if (!clearRuntime()) {
             stopUnconfirmed(reason);
             return;
         }
+        // Retain only the explicit safe replacement, never another account's
+        // direct exceptions. An unsupported restriction keeps a strict guard.
+        lastProvider = blockedPolicy;
         String notice = rememberProtection(true) ? reason : reason + " · " + PROTECTION_NOT_SAVED;
         try {
             ensureTun(NO_UPSTREAM);
@@ -1221,7 +1237,7 @@ public final class TunnelService extends VpnService {
             }
         }
         if (selected != null && selected.equals(guardNetwork) && guardPolicy != null
-                && guardPolicy.catalog.equals(policy.catalog) && guardPolicy.provider.equals(policy.provider) && guardPolicy.dns == policy.dns
+                && guardPolicy.catalog.sameRoutes(policy.catalog) && guardPolicy.provider.equals(policy.provider) && guardPolicy.dns == policy.dns
                 && socketTarget != null && coreRunning) return;
         if (!stopCoreQuietly()) {
             stopUnconfirmed("Не удалось обновить Kill Switch");
@@ -1238,6 +1254,9 @@ public final class TunnelService extends VpnService {
                 LibXray.registerDialerController(PROTECTOR);
                 protectorRegistered = true;
             }
+            // Bind native bootstrap DNS to the current physical link as in
+            // startNative; never retain another network's resolver.
+            installBootstrapDns(PROTECTOR, bootstrapDns(links.get(selected).properties), 0);
             try (var borrowed = ParcelFileDescriptor.dup(tun.getFileDescriptor())) {
                 if (Build.VERSION.SDK_INT >= 30) {
                     int flags = Os.fcntlInt(borrowed.getFileDescriptor(), OsConstants.F_GETFL, 0);
@@ -1274,6 +1293,7 @@ public final class TunnelService extends VpnService {
             var old = service.current;
             if (old.policy.catalog.equals(next.catalog)) return;
             service.current = new Request(old.server, old.fingerprint, old.policy.withCatalog(next.catalog), old.lease, old.session);
+            if (old.policy.catalog.sameRoutes(next.catalog)) return;
             var running = service.handoff.running();
             if (running != null && service.authorized) service.startCore(running);
             else if (old.policy.killSwitch || systemAlwaysOn()) service.refreshGuard(service.current.policy);
@@ -1282,7 +1302,14 @@ public final class TunnelService extends VpnService {
 
     private void confirmBlocked(String reason) {
         publish(State.PROTECTING, reason.isEmpty() ? "" : reason + " · Android применяет маршруты блокировки");
-        awaitRoutes(() -> publish(State.BLOCKED, reason.isEmpty() ? "" : reason + BLOCKED_SUFFIX), () -> {
+        awaitRoutes(() -> {
+            if (coreStopUnconfirmed) return;
+            String status = guardNetwork != null && guardPolicy != null && !guardPolicy.provider.restrictiveUnsupported()
+                && socketTarget != null && coreRunning
+                ? "Разрешённые российские маршруты могут быть доступны"
+                : "Прямой обход сейчас недоступен · полная блокировка";
+            publish(State.BLOCKED, (reason.isEmpty() ? status : reason + " · " + status) + BLOCKED_SUFFIX);
+        }, () -> {
             VpnLog.add(VpnLog.Event.PROTECTION_FAILED);
             publish(State.WAITING, reason.isEmpty() ? "Android не подтвердил блокировку трафика" :
                 reason + " · Android не подтвердил блокировку");
@@ -1305,6 +1332,7 @@ public final class TunnelService extends VpnService {
         connectionGeneration++;
         authorized = false;
         current = null;
+        lastProvider = RoutePolicy.ProviderRouting.EMPTY;
         activeServer = null;
         socketTarget = null;
         try { LibXray.resetDNS(); }
