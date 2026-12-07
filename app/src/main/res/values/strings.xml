@@ -11,7 +11,7 @@
     <string name="vpn_tile_connected">Подключён</string>
     <string name="vpn_tile_waiting">Переподключение</string>
     <string name="vpn_tile_protecting">Включаем защиту</string>
-    <string name="vpn_tile_blocked">Трафик заблокирован</string>
+    <string name="vpn_tile_blocked">Трафик VPN заблокирован</string>
     <string name="vpn_tile_stopping">Отключение</string>
     <string name="vpn_tile_unconfirmed">Защита не подтверждена</string>
     <string name="vpn_tile_open_app">Откройте Lizercool на главном экране</string>
@@ -21,7 +21,7 @@
     <string name="vpn_notification_connected">VPN подключён</string>
     <string name="vpn_notification_reconnecting">Переподключаем VPN</string>
     <string name="vpn_notification_waiting">Ожидаем подключения</string>
-    <string name="vpn_notification_blocked">Интернет заблокирован</string>
+    <string name="vpn_notification_blocked">Трафик VPN заблокирован</string>
     <string name="vpn_notification_stopping">Отключаем VPN</string>
     <string name="vpn_notification_starting_hint">Устанавливаем соединение</string>
     <string name="vpn_notification_waiting_hint">Ждём сеть для переподключения</string>

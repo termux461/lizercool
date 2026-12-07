@@ -299,6 +299,24 @@ final class RoutePolicy {
         }
     }
 
+    // Provider rules take precedence over local overrides. Never use an unreviewed
+    // global GeoIP list: shared CDN prefixes can contain non-Russian services.
+    JSONArray mandatoryDirectRules() throws JSONException {
+        return new JSONArray()
+            .put(new JSONObject().put("type", "field").put("domain", new JSONArray(catalog.russianDomains())).put("outboundTag", "direct"))
+            .put(new JSONObject().put("type", "field").put("ip", new JSONArray(LOCAL_NETWORKS)).put("outboundTag", "direct"));
+    }
+
+    JSONArray effectiveRules(boolean guarding) throws JSONException {
+        var result = mandatoryDirectRules();
+        if (!guarding) {
+            var local = xrayRules();
+            for (int i = 0; i < local.length() - 1; i++) result.put(local.get(i));
+        }
+        return result.put(new JSONObject().put("type", "field").put("network", "tcp,udp")
+            .put("outboundTag", guarding ? "blocked" : fallback.tag));
+    }
+
     JSONArray xrayRules() throws JSONException {
         JSONArray rows = new JSONArray();
         var ordered = rules.stream().filter(Rule::enabled).sorted(Comparator.comparing(Rule::kind)

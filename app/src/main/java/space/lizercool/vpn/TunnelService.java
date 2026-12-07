@@ -65,20 +65,27 @@ public final class TunnelService extends VpnService {
     static volatile State state = State.OFF;
     static volatile String detail = "";
     static volatile Xray.Server activeServer;
-    private record SocketTarget(TunnelService service, Network network, AccessLease lease) {}
+    private record SocketTarget(TunnelService service, Network network, AccessLease lease, boolean guardOnly) {
+        SocketTarget(TunnelService service, Network network, AccessLease lease) {
+            this(service, network, lease, false);
+        }
+        boolean valid() {
+            return guardOnly || (lease != null && lease.validAt(SystemClock.elapsedRealtime()));
+        }
+    }
     private static volatile SocketTarget socketTarget;
     private static boolean protectorRegistered;
     // libXray discards its instance reference even when Close returns an error.
     private static boolean coreStopUnconfirmed;
     private static final libXray.DialerController PROTECTOR = fd -> {
         SocketTarget target = socketTarget;
-        if (target == null || !target.lease.validAt(SystemClock.elapsedRealtime())) return false;
+        if (target == null || !target.valid()) return false;
         try {
             if (!target.service.protect((int) fd)) return false;
             try (ParcelFileDescriptor socket = ParcelFileDescriptor.fromFd((int) fd)) {
                 target.network.bindSocket(socket.getFileDescriptor());
             }
-            return socketTarget == target && target.lease.validAt(SystemClock.elapsedRealtime());
+            return socketTarget == target && target.valid();
         } catch (IOException | RuntimeException invalid) { return false; }
     };
     private static final AtomicReference<Request> requested = new AtomicReference<>();
@@ -91,7 +98,7 @@ public final class TunnelService extends VpnService {
     private static final int NOTIFICATION_ID = 27;
     private static final int FAILURE_NOTIFICATION_ID = 28;
     private static final String REVALIDATE = "Откройте Lizercool, чтобы проверить подписку и подключиться";
-    private static final String BLOCKED_SUFFIX = " · интернет заблокирован";
+    private static final String BLOCKED_SUFFIX = " · трафик VPN заблокирован";
     private static final String PROTECTION_NOT_SAVED = "Не удалось сохранить состояние Kill Switch";
     private static final Network[] NO_UPSTREAM = new Network[0];
     private static final long HEALTH_INTERVAL_MS = 60_000;
@@ -236,6 +243,8 @@ public final class TunnelService extends VpnService {
     private boolean reconnecting;
     private SessionStore store;
     private boolean coreRunning;
+    private Network guardNetwork;
+    private RoutePolicy guardPolicy;
     private int processedStartId;
     private volatile boolean disposed;
     private volatile boolean legacyAlwaysOn;
@@ -252,7 +261,8 @@ public final class TunnelService extends VpnService {
                 SocketTarget target = socketTarget;
                 if (target != null && target.service == TunnelService.this && target.network.equals(network)) {
                     socketTarget = null;
-                    reconcile();
+                    if (current == null) queueNetworkChange();
+                    else reconcile();
                 } else {
                     queueNetworkChange();
                 }
@@ -389,6 +399,7 @@ public final class TunnelService extends VpnService {
             RoutePolicy next = store.policy();
             if (current == null) {
                 if (!next.killSwitch && !systemAlwaysOn()) disconnectManually();
+                else if (tun != null) refreshGuard(next);
                 return;
             }
             if (!rememberProtection(next.killSwitch || systemAlwaysOn())) {
@@ -473,7 +484,7 @@ public final class TunnelService extends VpnService {
             current = new Request(server, server.fingerprint(), current.policy, next, session);
             activeServer = server;
             SocketTarget target = socketTarget;
-            if (target != null) socketTarget = new SocketTarget(this, target.network, next);
+            if (target != null && !target.guardOnly) socketTarget = new SocketTarget(this, target.network, next);
             checkExpiry();
             if (current == null) return;
         }
@@ -633,10 +644,13 @@ public final class TunnelService extends VpnService {
     }
 
     private void queueNetworkChange() {
-        if (disposed || current == null || networkChange != null) return;
+        if (disposed || networkChange != null) return;
         networkChange = schedule(() -> {
             networkChange = null;
-            reconcile();
+            if (current != null) reconcile();
+            else if (tun != null && (state == State.BLOCKED || state == State.PROTECTING)) {
+                refreshGuard(store.policy());
+            }
         }, 120);
     }
 
@@ -653,7 +667,10 @@ public final class TunnelService extends VpnService {
             pauseForRenewal();
             return;
         }
-        if (!authorized && (current.policy.killSwitch || systemAlwaysOn()) && !guardReady()) return;
+        if (!authorized && (current.policy.killSwitch || systemAlwaysOn())) {
+            if (!guardReady()) return;
+            refreshGuard(current.policy);
+        }
         var candidates = new ArrayList<NetworkHandoff.Candidate<Network>>();
         for (var entry : links.entrySet()) {
             PhysicalLink link = entry.getValue();
@@ -879,9 +896,11 @@ public final class TunnelService extends VpnService {
             }
             installBootstrapDns(PROTECTOR, path.dnsServers(), handoff.dnsOffset(path));
             if (preflight) {
-                var config = Xray.preflightConfig(server, port, password);
-                coreRunning = true;
-                Xray.start(config);
+                try (var borrowed = ParcelFileDescriptor.dup(tun.getFileDescriptor())) {
+                    var config = Xray.guardConfig(current.policy, borrowed.getFd(), server, port, password);
+                    coreRunning = true;
+                    Xray.start(config);
+                }
             } else {
                 // Xray duplicates a valid descriptor. Keep the service's master TUN FD out of the native call.
                 try (var borrowed = ParcelFileDescriptor.dup(tun.getFileDescriptor())) {
@@ -1037,6 +1056,11 @@ public final class TunnelService extends VpnService {
 
     private void waitForNetwork(String reason) {
         reconnecting |= state == State.CONNECTED;
+        if (guardNetwork != null && current != null && (current.policy.killSwitch || systemAlwaysOn())) {
+            refreshGuard(current.policy);
+            confirmBlocked(reason);
+            return;
+        }
         if (!stopCoreQuietly()) {
             clearRuntime();
             stopUnconfirmed(reason);
@@ -1045,6 +1069,7 @@ public final class TunnelService extends VpnService {
         if (current.policy.killSwitch || systemAlwaysOn()) {
             try {
                 ensureTun(NO_UPSTREAM);
+                refreshGuard(current.policy);
                 confirmBlocked(reason);
                 return;
             } catch (IOException | RuntimeException unavailable) {
@@ -1059,6 +1084,8 @@ public final class TunnelService extends VpnService {
     }
 
     private void stopCore() throws Exception {
+        guardNetwork = null;
+        guardPolicy = null;
         socketTarget = null;
         cancel(routeConfirmation);
         cancel(healthTimer);
@@ -1121,6 +1148,7 @@ public final class TunnelService extends VpnService {
         String notice = rememberProtection(true) ? reason : reason + " · " + PROTECTION_NOT_SAVED;
         try {
             ensureTun(NO_UPSTREAM);
+            refreshGuard(store.policy());
             confirmBlocked(notice);
         } catch (IOException | RuntimeException unavailable) {
             VpnLog.add(VpnLog.Event.PROTECTION_FAILED);
@@ -1137,6 +1165,63 @@ public final class TunnelService extends VpnService {
         publish(State.FAILED, (reason.isEmpty() ? "" : reason + " · ")
             + "Xray не подтвердил остановку. Включите системную блокировку VPN и перезапустите приложение."
             + (saved ? "" : " · " + PROTECTION_NOT_SAVED));
+    }
+
+    // Select a usable physical network without turning off Android's full TUN routes.
+    private void refreshGuard(RoutePolicy policy) {
+        if (disposed || stopQueued || tun == null || coreStopUnconfirmed) return;
+        Network selected = null;
+        int best = -1;
+        for (var entry : links.entrySet()) {
+            PhysicalLink link = entry.getValue();
+            var caps = link.capabilities;
+            if (link.blocked || caps == null || link.properties == null
+                    || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+                    || link.properties.getLinkAddresses().isEmpty()
+                    || (Build.VERSION.SDK_INT >= 28 && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED))) continue;
+            int score = (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ? 2 : 0)
+                + (isPreferred(caps) ? 1 : 0);
+            if (score > best || (score == best && entry.getKey().equals(guardNetwork))) {
+                best = score;
+                selected = entry.getKey();
+            }
+        }
+        if (selected != null && selected.equals(guardNetwork) && guardPolicy == policy
+                && socketTarget != null && coreRunning) return;
+        if (!stopCoreQuietly()) {
+            stopUnconfirmed("Не удалось обновить Kill Switch");
+            return;
+        }
+        try {
+            if (selected == null) {
+                ensureTun(NO_UPSTREAM);
+                return;
+            }
+            ensureTun(new Network[]{selected});
+            socketTarget = new SocketTarget(this, selected, null, true);
+            if (!protectorRegistered) {
+                LibXray.registerDialerController(PROTECTOR);
+                protectorRegistered = true;
+            }
+            try (var borrowed = ParcelFileDescriptor.dup(tun.getFileDescriptor())) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    int flags = Os.fcntlInt(borrowed.getFileDescriptor(), OsConstants.F_GETFL, 0);
+                    Os.fcntlInt(borrowed.getFileDescriptor(), OsConstants.F_SETFL, flags | OsConstants.O_NONBLOCK);
+                }
+                var config = Xray.guardConfig(policy, borrowed.getFd(), null, 0, "");
+                coreRunning = true;
+                Xray.start(config);
+            }
+            guardNetwork = selected;
+            guardPolicy = policy;
+        } catch (Exception | LinkageError unavailable) {
+            // Failure never closes the master TUN or falls back to unrestricted direct traffic.
+            if (!stopCoreQuietly()) stopUnconfirmed("Ошибка защитного ядра");
+            else {
+                try { ensureTun(NO_UPSTREAM); }
+                catch (IOException | RuntimeException ignored) { VpnLog.add(VpnLog.Event.PROTECTION_FAILED); }
+            }
+        }
     }
 
     private void confirmBlocked(String reason) {

@@ -615,7 +615,7 @@ public final class MainActivity extends Activity {
             case CONNECTED -> "Сервер ответил через VPN";
             case RECONNECTING, WAITING -> "Ждём доступную сеть или ответ сервера";
             case PROTECTING -> "Android применяет маршруты блокировки";
-            case BLOCKED -> "Kill Switch удерживает IPv4, IPv6 и DNS внутри VPN";
+            case BLOCKED -> "Kill Switch блокирует трафик VPN; прямые российские ресурсы доступны при наличии сети";
             case STOPPING -> "Останавливаем туннель";
             case FAILED -> "Не удалось запустить туннель";
             case OFF -> "VPN сейчас выключен";
@@ -1549,13 +1549,13 @@ public final class MainActivity extends Activity {
             action -> savePolicy(policy.withSettings(policy.rules, action, policy.killSwitch, policy.dns))));
         add(body, fallback, 14);
 
-        var dns = card("DNS через VPN", policy.dns.label, card);
+        var dns = card("DNS через VPN", policy.dns.label + " · российские домены через Яндекс.DNS", card);
         clickable(dns, this::chooseDns);
         add(body, dns, 8);
 
-        var services = card("Российские сервисы", "Маршрут для Яндекса, Ozon, MAX и других", card);
-        clickable(services, this::chooseServiceRoute);
+        var services = card("Российские сервисы", "Напрямую · обязательные правила провайдера", card);
         add(body, services, 8);
+        add(body, card("Локальная сеть", "Напрямую · обязательное правило", card), 8);
 
         add(body, text("Правила", 21, ink, true), 18);
         add(body, button("Добавить правило", primary, Color.WHITE, () -> editRule(-1)), 8);
@@ -1563,6 +1563,7 @@ public final class MainActivity extends Activity {
         for (int i = 0; i < policy.rules.size(); i++) {
             int index = i;
             RoutePolicy.Rule rule = policy.rules.get(i);
+            if (rule.kind() == RoutePolicy.Kind.RU_DOMAINS || rule.kind() == RoutePolicy.Kind.LAN) continue;
             var panel = column();
             panel.setBackground(background(card, 16, true));
             panel.setPadding(dp(12), dp(6), dp(12), dp(9));
@@ -1605,7 +1606,7 @@ public final class MainActivity extends Activity {
         killRow.setPadding(dp(14), dp(10), dp(12), dp(10));
         LinearLayout detail = column();
         detail.addView(text("Kill Switch", 16, ink, true));
-        add(detail, text("При обрыве блокирует IPv4, IPv6 и DNS, пока Android держит туннель Lizercool.", 13, muted, false), 3);
+        add(detail, text("При обрыве блокирует трафик VPN. Российские ресурсы и локальная сеть остаются доступными.", 13, muted, false), 3);
         killRow.addView(detail, new LinearLayout.LayoutParams(0, -2, 1));
         Switch kill = toggle("Kill Switch", policy.killSwitch);
         kill.setOnCheckedChangeListener((v, checked) ->

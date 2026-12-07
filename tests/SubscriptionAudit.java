@@ -164,13 +164,15 @@ public final class SubscriptionAudit {
             check(inbounds.getJSONObject(1).getString("listen").equals("127.0.0.1"), "Health proxy listens on loopback");
             check(config.getJSONObject("env").length() == 1, "Never import remote env");
             var localRules = config.getJSONObject("routing").getJSONArray("rules");
-            check(localRules.getJSONObject(2).getString("outboundTag").equals("vpn") &&
-                localRules.getJSONObject(2).getJSONArray("domain").getString(0).equals("full:cp.cloudflare.com") &&
-                localRules.getJSONObject(2).getJSONArray("domain").getString(1).equals("full:www.google.com") &&
-                localRules.getJSONObject(3).getString("outboundTag").equals("blocked"),
+            check(localRules.getJSONObject(3).getString("outboundTag").equals("vpn") &&
+                localRules.getJSONObject(3).getJSONArray("domain").getString(0).equals("full:cp.cloudflare.com") &&
+                localRules.getJSONObject(3).getJSONArray("domain").getString(1).equals("full:www.google.com") &&
+                localRules.getJSONObject(4).getString("outboundTag").equals("blocked"),
                 "Health proxy tests only the VPN outbound and has no direct fallback");
-            check(localRules.getJSONObject(4)
-                .getJSONArray("domain").getString(0).equals("full:example.com"), "Keep local rule order");
+            check(localRules.getJSONObject(5).getString("outboundTag").equals("direct")
+                && localRules.getJSONObject(5).getJSONArray("domain").toString().contains("domain:ru")
+                && localRules.getJSONObject(7).getJSONArray("domain").getString(0).equals("full:example.com"),
+                "Mandatory Russian rules precede local overrides");
             var dnsOut = config.getJSONArray("outbounds").getJSONObject(2);
             check(dnsOut.getJSONObject("settings").getJSONArray("rules").getJSONObject(0).getString("qType").equals("1,28")
                 && dnsOut.getJSONObject("streamSettings").getJSONObject("sockopt").getString("dialerProxy").equals("vpn"),
@@ -180,9 +182,24 @@ public final class SubscriptionAudit {
                 && config.getJSONObject("dns").getJSONObject("hosts").getString("full:dns.google").equals("8.8.8.8")
                 && !resolved.hosts().has("full:dns.google"),
                 "The selected DNS profile applies to both DoH and TCP DNS");
-            check("53".equals(localRules.getJSONObject(0).getString("port"))
-                && "dns-out".equals(localRules.getJSONObject(0).getString("outboundTag"))
-                && "vpn".equals(localRules.getJSONObject(1).getString("outboundTag")), "DNS is handled before direct rules");
+            check("53".equals(localRules.getJSONObject(1).getString("port"))
+                && "dns-out".equals(localRules.getJSONObject(1).getString("outboundTag"))
+                && "vpn".equals(localRules.getJSONObject(2).getString("outboundTag"))
+                && "direct".equals(localRules.getJSONObject(0).getString("outboundTag")), "DNS is handled before direct rules");
+            var split = config.getJSONObject("dns");
+            check(split.getBoolean("disableFallbackIfMatch")
+                && split.getJSONArray("servers").getJSONObject(1).getBoolean("skipFallback"), "DNS cannot fall back across classes");
+            var guard = Xray.guardConfig(policy, 17, null, 0, "");
+            var guardOut = guard.getJSONArray("outbounds");
+            var guardRules = guard.getJSONObject("routing").getJSONArray("rules");
+            check(guardOut.length() == 3 && guardOut.getJSONObject(0).getString("tag").equals("blocked")
+                && guardRules.getJSONObject(1).getString("outboundTag").equals("blocked")
+                && guardRules.getJSONObject(guardRules.length()-1).getString("outboundTag").equals("blocked")
+                && !guardRules.toString().contains("full:example.com"), "Guard is default-deny, ignoring arbitrary user DIRECT rules");
+            var checking = Xray.guardConfig(policy, 17, resolved, 18081, "fixture");
+            check(checking.getJSONArray("outbounds").length() == 4
+                && checking.getJSONObject("routing").getJSONArray("rules").getJSONObject(3).getString("outboundTag").equals("vpn"),
+                "Guarded preflight permits only the health proxy to use VPN");
             if (args.length == 1) {
                 Files.writeString(Path.of(args[0], "config-" + i + ".json"), config.toString());
                 if (i == 0) {
