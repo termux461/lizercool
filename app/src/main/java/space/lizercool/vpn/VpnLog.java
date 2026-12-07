@@ -24,7 +24,12 @@ final class VpnLog {
         PROTECTION_STORAGE_FAILED("Не удалось сохранить состояние защиты"),
         PROTECTION_STOP_STORAGE_FAILED("VPN отключён · не удалось сохранить сброс Kill Switch"),
         EXPIRY_ALARM_FAILED("Не удалось настроить системный таймер подписки"),
-        CELLULAR_REQUEST_FAILED("Android отклонил запрос резервной мобильной сети");
+        CELLULAR_REQUEST_FAILED("Android отклонил запрос резервной мобильной сети"),
+        CATALOG_OK("Каталог маршрутизации проверен"),
+        CATALOG_FAILED("Каталог недоступен или отклонён · сохранены прежние правила"),
+        DOMESTIC_DNS_FAILED("Российский DNS не отвечает · проверьте маршрутизацию"),
+        GUARD_STARTED("Защитное ядро запущено"),
+        GUARD_FAILED("Защитное ядро не запустилось · полная блокировка");
 
         final String label;
         Event(String label) { this.label = label; }

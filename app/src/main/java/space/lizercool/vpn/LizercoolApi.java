@@ -270,11 +270,11 @@ final class LizercoolApi {
         c.setRequestProperty("User-Agent", userAgent);
     }
 
-    static String routingCatalog(String cookie) throws IOException {
+    String routingCatalog(String cookie) throws IOException {
         if (!validSessionCookie(cookie)) throw new SessionExpired();
         URL url = new URL(ORIGIN + "/api/routing/v1/catalog");
-        HttpURLConnection c = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
-        configureRequest(c, "Lizercool (Android)");
+        HttpURLConnection c = connection(url);
+        configureRequest(c, userAgent);
         c.setUseCaches(false);
         c.setRequestProperty("Cache-Control", "no-cache, no-store");
         c.setRequestProperty("Cookie", cookie);

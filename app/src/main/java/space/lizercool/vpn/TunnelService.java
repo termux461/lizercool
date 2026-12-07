@@ -947,8 +947,12 @@ public final class TunnelService extends VpnService {
         }
         healthIo.execute(() -> {
             boolean ready = probeEndpoints(probe);
-            boolean dnsReady = !ready || probe.preflightServer != null || tunnelDnsResponds(probe);
-            execute(() -> finishHealth(probe, ready, dnsReady));
+            boolean dnsReady = !ready || probe.preflightServer != null || tunnelDnsResponds(probe, false);
+            boolean domesticReady = !ready || probe.preflightServer != null || tunnelDnsResponds(probe, true);
+            execute(() -> {
+                if (health == probe && !domesticReady) VpnLog.add(VpnLog.Event.DOMESTIC_DNS_FAILED);
+                finishHealth(probe, ready, dnsReady);
+            });
         });
     }
 
@@ -965,7 +969,7 @@ public final class TunnelService extends VpnService {
         return false;
     }
 
-    private boolean tunnelDnsResponds(Health probe) {
+    private boolean tunnelDnsResponds(Health probe, boolean domestic) {
         // Bind to this VPN before sending to its virtual DNS address, even during a handoff.
         try {
             Network vpn = networkManager.getActiveNetwork();
@@ -973,7 +977,7 @@ public final class TunnelService extends VpnService {
             try (var socket = new java.net.DatagramSocket()) {
                 vpn.bindSocket(socket);
                 socket.connect(InetAddress.getByName(Xray.TUN_DNS), 53);
-                return TunnelDnsProbe.query(socket);
+                return domestic ? TunnelDnsProbe.domestic(socket) : TunnelDnsProbe.query(socket);
             }
         } catch (IOException | RuntimeException unavailable) {
             return false;
@@ -1228,8 +1232,10 @@ public final class TunnelService extends VpnService {
             }
             guardNetwork = selected;
             guardPolicy = policy;
+            VpnLog.add(VpnLog.Event.GUARD_STARTED);
         } catch (Exception | LinkageError unavailable) {
             // Failure never closes the master TUN or falls back to unrestricted direct traffic.
+            VpnLog.add(VpnLog.Event.GUARD_FAILED);
             if (!stopCoreQuietly()) stopUnconfirmed("Ошибка защитного ядра");
             else {
                 try { ensureTun(NO_UPSTREAM); }

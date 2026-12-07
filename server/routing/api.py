@@ -15,6 +15,8 @@ def create_router(require_user):
             body = path.read_bytes()
         except FileNotFoundError:
             raise HTTPException(503, "Routing catalog has not been generated")
+        if len(body) > 65536:
+            raise HTTPException(503, "Routing catalog exceeds size limit")
         return Response(body, media_type="application/json",
                         headers={"Cache-Control": "private, no-store", "Vary": "Cookie"})
 

@@ -62,6 +62,15 @@ class CatalogTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 update.reviewed_cidrs([invalid])
 
+    def test_provider_routes(self):
+        self.assertEqual(update.provider_routes({"directDomains": ["example.org", "example.org"]})["directDomains"],
+                         ["example.org"])
+        for bad in [{"directDomains": ["dns.google"]}, {"directDomains": ["example.org"], "proxyDomains": ["a.example.org"]},
+                    {"directDomains": ["*.example.org"]}, {"blockDomains": ["https://example.org"]},
+                    {"directDomains": ["example.org:443"]}, {"unknown": []}]:
+            with self.assertRaises(ValueError):
+                update.provider_routes(bad)
+
     def test_revision_floor(self):
         source = {portal: [portal] for portal in update.PRIMARY.values()}
         source.update({f"fixture-{i}.ru": [f"fixture-{i}.ru"] for i in range(75)})
