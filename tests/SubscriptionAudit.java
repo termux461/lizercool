@@ -134,6 +134,25 @@ public final class SubscriptionAudit {
         expectRejected("[]", true);
         expectRejected("{\"outbounds\":[]}", true);
         RoutePolicy policy = checkRoutes();
+        var providerDoc = new JSONObject().put("outbounds", new JSONArray()
+            .put(raw).put(new JSONObject().put("tag", "ru-direct").put("protocol", "freedom"))
+            .put(new JSONObject().put("tag", "deny").put("protocol", "blackhole")))
+            .put("routing", new JSONObject().put("rules", new JSONArray()
+                .put(new JSONObject().put("type", "field").put("domain", new JSONArray().put("full:blocked.ru")).put("outboundTag", "deny"))
+                .put(new JSONObject().put("type", "field").put("domain", new JSONArray().put("domain:yandex.ru").put("full:ya.ru")).put("outboundTag", "ru-direct"))
+                .put(new JSONObject().put("type", "field").put("ip", new JSONArray().put("93.158.134.0/24")).put("outboundTag", "ru-direct"))
+                .put(new JSONObject().put("type", "field").put("domain", new JSONArray().put("domain:example.org")).put("port", "443").put("outboundTag", "ru-direct"))));
+        var providerServer = Xray.parseServers(providerDoc.toString()).get(0);
+        check(providerServer.routing().partial() && providerServer.routing().rules().size() == 3,
+            "Only safe destination rules imported, conditional rule is not broadened");
+        var providerPolicy = policy.withProvider(providerServer.routing());
+        var imported = providerPolicy.effectiveRules(true);
+        check(imported.getJSONObject(0).getString("outboundTag").equals("blocked")
+            && imported.getJSONObject(1).getJSONArray("domain").getString(1).equals("full:ya.ru")
+            && imported.getJSONObject(2).getJSONArray("ip").getString(0).equals("93.158.134.0/24")
+            && !imported.toString().contains("domain:example.org"), "Provider tags and priority survive Kill Switch");
+        check(providerPolicy.withCatalog(RoutePolicy.Catalog.bundled()).provider.equals(providerServer.routing()),
+            "API refresh must not erase subscription routing");
         var profiles = new JSONObject();
         for (var service : RoutePolicy.Service.values()) profiles.put(service.name(), new JSONArray(service.domains));
         var catalog = new JSONObject().put("schema", 1).put("revision", 1).put("services", profiles);

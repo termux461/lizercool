@@ -245,6 +245,7 @@ public final class TunnelService extends VpnService {
     private boolean coreRunning;
     private Network guardNetwork;
     private RoutePolicy guardPolicy;
+    private RoutePolicy.ProviderRouting lastProvider = RoutePolicy.ProviderRouting.EMPTY;
     private int processedStartId;
     private volatile boolean disposed;
     private volatile boolean legacyAlwaysOn;
@@ -384,7 +385,8 @@ public final class TunnelService extends VpnService {
                 stopUnconfirmed("Подключение отменено");
                 return;
             }
-            current = connect;
+            lastProvider = connect.server == null ? RoutePolicy.ProviderRouting.EMPTY : connect.server.routing();
+            current = new Request(connect.server, connect.fingerprint, connect.policy.withProvider(lastProvider), connect.lease, connect.session);
             reconnecting = replacing;
             activeServer = connect.server;
             publishConnecting("Проверяем подписку и выбранный сервер");
@@ -396,7 +398,7 @@ public final class TunnelService extends VpnService {
             if (current == null && state != State.BLOCKED && state != State.PROTECTING) restoreProtection();
             else checkExpiry();
         } else if (CONFIGURE.equals(action)) {
-            RoutePolicy next = store.policy();
+            RoutePolicy next = store.policy().withProvider(lastProvider);
             if (current == null) {
                 if (!next.killSwitch && !systemAlwaysOn()) disconnectManually();
                 else if (tun != null) refreshGuard(next);
@@ -473,7 +475,14 @@ public final class TunnelService extends VpnService {
             }
             server = result.serverForStartup(fingerprint, now);
         }
+        if (serviceCheck && server != null && result.servers() != null) {
+            for (var verified : result.servers()) if (verified.fingerprint().equals(server.fingerprint())) {
+                server = verified;
+                break;
+            }
+        }
         AccessLease confirmed = serviceCheck && server != null ? result.confirmedLease(server.fingerprint(), now) : null;
+        boolean routingChanged = confirmed != null && !lastProvider.equals(server.routing());
         if (confirmed == null && current.lease != null && !current.lease.validAt(now)) {
             pauseForRenewal();
             return;
@@ -484,7 +493,11 @@ public final class TunnelService extends VpnService {
                 && accountLimit.deadline() < current.lease.deadline()) next = accountLimit;
         if (next != null) {
             if (fingerprint.isEmpty()) store.selectedServer(session, server.fingerprint());
-            current = new Request(server, server.fingerprint(), current.policy, next, session);
+            if (confirmed != null) {
+                lastProvider = server.routing();
+                if (routingChanged || !authorized) VpnLog.add(lastProvider.partial() ? VpnLog.Event.PROVIDER_PARTIAL : VpnLog.Event.PROVIDER_ROUTING);
+            }
+            current = new Request(server, server.fingerprint(), current.policy.withProvider(lastProvider), next, session);
             activeServer = server;
             SocketTarget target = socketTarget;
             if (target != null && !target.guardOnly) socketTarget = new SocketTarget(this, target.network, next);
@@ -505,6 +518,10 @@ public final class TunnelService extends VpnService {
             authorized = true;
             handoff.begin();
             reconcile();
+        } else if (routingChanged && current != null) {
+            var running = handoff.running();
+            if (running != null) startCore(running);
+            else { refreshGuard(current.policy); reconcile(); }
         }
     }
 
@@ -654,7 +671,7 @@ public final class TunnelService extends VpnService {
                 if (guardNetwork != null && (current.policy.killSwitch || systemAlwaysOn())) refreshGuard(current.policy);
                 reconcile();
             } else if (tun != null && (state == State.BLOCKED || state == State.PROTECTING)) {
-                refreshGuard(store.policy());
+                refreshGuard(store.policy().withProvider(lastProvider));
             }
         }, 120);
     }
@@ -1165,7 +1182,7 @@ public final class TunnelService extends VpnService {
         String notice = rememberProtection(true) ? reason : reason + " · " + PROTECTION_NOT_SAVED;
         try {
             ensureTun(NO_UPSTREAM);
-            refreshGuard(store.policy());
+            refreshGuard(store.policy().withProvider(lastProvider));
             confirmBlocked(notice);
         } catch (IOException | RuntimeException unavailable) {
             VpnLog.add(VpnLog.Event.PROTECTION_FAILED);
@@ -1204,7 +1221,7 @@ public final class TunnelService extends VpnService {
             }
         }
         if (selected != null && selected.equals(guardNetwork) && guardPolicy != null
-                && guardPolicy.catalog.equals(policy.catalog) && guardPolicy.dns == policy.dns
+                && guardPolicy.catalog.equals(policy.catalog) && guardPolicy.provider.equals(policy.provider) && guardPolicy.dns == policy.dns
                 && socketTarget != null && coreRunning) return;
         if (!stopCoreQuietly()) {
             stopUnconfirmed("Не удалось обновить Kill Switch");
@@ -1248,7 +1265,7 @@ public final class TunnelService extends VpnService {
         TunnelService service = runningService;
         if (service != null) service.execute(() -> {
             if (service.disposed || stopQueued) return;
-            var next = service.store.policy();
+            var next = service.store.policy().withProvider(service.lastProvider);
             if (service.current == null) {
                 if (service.tun != null && (state == State.BLOCKED || state == State.PROTECTING))
                     service.refreshGuard(next);

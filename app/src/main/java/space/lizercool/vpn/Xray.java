@@ -25,7 +25,11 @@ final class Xray {
     static final String TUN_DNS = "10.77.0.2";
     static final String TUN_DNS6 = "fd77::2";
 
-    record Server(String name, String transport, JSONObject outbound, String fingerprint, String countryCode) {
+    record Server(String name, String transport, JSONObject outbound, String fingerprint, String countryCode,
+                  RoutePolicy.ProviderRouting routing) {
+        Server(String name, String transport, JSONObject outbound, String fingerprint, String countryCode) {
+            this(name, transport, outbound, fingerprint, countryCode, RoutePolicy.ProviderRouting.EMPTY);
+        }
         String country() {
             return countryCode.isEmpty() ? "" : new Locale("", countryCode).getDisplayCountry(new Locale("ru"));
         }
@@ -118,6 +122,8 @@ final class Xray {
                     if (incompleteVless(outbound)) incomplete = true;
                     continue;
                 }
+                server = new Server(server.name(), server.transport(), server.outbound(), server.fingerprint(),
+                    server.countryCode(), RoutePolicy.importRouting(document, outbound));
                 if (full && !retainFingerprint.equals(server.fingerprint())) continue;
                 if (configurations.add(server.fingerprint())) {
                     if (full) servers.set(MAX_SERVERS - 1, server);
@@ -417,6 +423,15 @@ final class Xray {
     private static JSONObject splitDns(RoutePolicy policy, JSONObject hosts) throws JSONException {
         hosts.put("full:" + DOMESTIC_HOST, new JSONArray().put("77.88.8.8").put("77.88.8.1"));
         var servers = new JSONArray().put(policy.dns.dohUrl());
+        for (var rule : policy.provider.rules()) {
+            var names = policy.providerDomains(rule);
+            if (names.isEmpty()) continue;
+            if (rule.tag().equals("blocked")) continue; // intercepted by the DNS outbound
+            boolean direct = rule.tag().equals("direct");
+            servers.put(new JSONObject().put("address", direct ? "https://" + DOMESTIC_HOST + "/dns-query" : policy.dns.dohUrl())
+                .put("tag", direct ? "dns-domestic" : "dns-query").put("skipFallback", true).put("finalQuery", true)
+                .put("domains", new JSONArray(names)));
+        }
         var exceptions = new JSONArray(policy.catalog.proxyMatchers());
         for (String host : policy.catalog.blockMatchers()) hosts.put(host, "#5");
         if (exceptions.length() != 0) servers.put(new JSONObject().put("address", policy.dns.dohUrl())
@@ -481,11 +496,24 @@ final class Xray {
 
     private static JSONObject dnsOutbound(RoutePolicy policy, boolean guarding) throws JSONException {
         var rules = new JSONArray();
+        for (var rule : policy.provider.rules()) {
+            var names = policy.providerDomains(rule);
+            if (names.isEmpty()) continue;
+            boolean direct = rule.tag().equals("direct");
+            var domains = new JSONArray(names);
+            if (rule.tag().equals("blocked") || (guarding && !direct)) {
+                rules.put(new JSONObject().put("action", "return").put("rCode", 5).put("domain", domains));
+            } else {
+                rules.put(new JSONObject().put("action", "hijack").put("qType", "1,28").put("domain", domains));
+                rules.put(new JSONObject().put("action", direct ? "return" : "direct").put("rCode", 0).put("domain", domains));
+            }
+        }
         if (!policy.catalog.blockDomains().isEmpty()) rules.put(new JSONObject().put("action", "return")
             .put("rCode", 5).put("domain", new JSONArray(policy.catalog.blockMatchers())));
         if (!policy.catalog.proxyDomains().isEmpty()) {
-            var proxyRule = new JSONObject().put("action", guarding ? "return" : "direct")
-                .put("domain", new JSONArray(policy.catalog.proxyMatchers()));
+            var domains = new JSONArray(policy.catalog.proxyMatchers());
+            if (!guarding) rules.put(new JSONObject().put("action", "hijack").put("qType", "1,28").put("domain", domains));
+            var proxyRule = new JSONObject().put("action", guarding ? "return" : "direct").put("domain", domains);
             if (guarding) proxyRule.put("rCode", 5);
             rules.put(proxyRule);
         }
