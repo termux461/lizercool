@@ -20,6 +20,13 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class RoutePolicy {
+    // List.of requires Android API 30; keep immutable lists on minSdk 26.
+    @SafeVarargs
+    private static <T> List<T> immutableList(T... values) {
+        for (T value : values) if (value == null) throw new NullPointerException();
+        return Collections.unmodifiableList(Arrays.asList(values.clone()));
+    }
+
     enum Action {
         DIRECT("Напрямую", "direct"), VPN("Через VPN", "vpn");
         final String label;
@@ -53,7 +60,7 @@ final class RoutePolicy {
 
         Service(String label, String... domains) {
             this.label = label;
-            this.domains = List.of(domains);
+            this.domains = immutableList(domains);
         }
     }
 
@@ -81,10 +88,10 @@ final class RoutePolicy {
 
     private static final int FORMAT = 2;
     // V2Fly domain-list-community, tld-ru and service domains outside those zones.
-    private static final List<String> RU_ZONES = List.of("moscow", "ru", "su", "tatar",
+    private static final List<String> RU_ZONES = immutableList("moscow", "ru", "su", "tatar",
         "xn--80adxhks", "xn--80asehdb", "xn--80aswg", "xn--c1avg", "xn--d1acj3b", "xn--p1acf", "xn--p1ai");
     // Only reviewed roots outside the built-in Russian zones may enter the shared direct rule.
-    private static final List<String> APPROVED_GENERAL_ROOTS = List.of(
+    private static final List<String> APPROVED_GENERAL_ROOTS = immutableList(
         "api.cdek.shopping", "detmir.st", "habr.com", "habrastorage.org", "onepricecoffee.com", "x5static.net");
 
     private static boolean underRoot(String host, String root) {
@@ -150,11 +157,11 @@ final class RoutePolicy {
 
         List<String> serviceDomains(Service service) {
             List<String> reviewed = switch (service) {
-                case YANDEX -> List.of("kinopoisk.ru", "yandex.com", "yastatic-net.ru");
-                case WILDBERRIES -> List.of("paywb.com");
-                case OZON -> List.of("ozon.market", "ozon.travel");
-                case VK -> List.of("cdn-vk.ru", "vkmessenger.com", "vkvideo.ru");
-                case GOSUSLUGI -> List.of("gu-st.ru");
+                case YANDEX -> immutableList("kinopoisk.ru", "yandex.com", "yastatic-net.ru");
+                case WILDBERRIES -> immutableList("paywb.com");
+                case OZON -> immutableList("ozon.market", "ozon.travel");
+                case VK -> immutableList("cdn-vk.ru", "vkmessenger.com", "vkvideo.ru");
+                case GOSUSLUGI -> immutableList("gu-st.ru");
                 default -> Collections.emptyList();
             };
             return Stream.concat(service.domains.stream(), profiles.get(service).stream()
@@ -224,7 +231,7 @@ final class RoutePolicy {
     }
 
     static RoutePolicy defaults() {
-        return new RoutePolicy(List.of(new Rule(Kind.RU_DOMAINS, "", Action.DIRECT, true),
+        return new RoutePolicy(immutableList(new Rule(Kind.RU_DOMAINS, "", Action.DIRECT, true),
             new Rule(Kind.LAN, "", Action.DIRECT, true)), Action.VPN, true, Dns.CLOUDFLARE);
     }
 

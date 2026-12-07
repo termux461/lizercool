@@ -166,7 +166,7 @@ public final class MainActivity extends Activity {
         policy = store.policy();
         favorites = store.favorites();
         if (state != null) {
-            page = state.getString("page", "home");
+            page = HomeControls.restorePage(state.getString("page", "home"));
             awaitingVpnPermission = state.getBoolean("awaitingVpnPermission");
             connectAfterPermission = state.getBoolean("connectAfterPermission");
         }
@@ -625,8 +625,11 @@ public final class MainActivity extends Activity {
             case FAILED, BLOCKED -> danger;
             default -> ink;
         };
-        boolean canStart = state == TunnelService.State.OFF || state == TunnelService.State.FAILED && TunnelService.activeServer == null
-            || state == TunnelService.State.BLOCKED && !retrying;
+        boolean connectQueued = TunnelService.connectQueued();
+        boolean stopQueued = TunnelService.stopQueued();
+        boolean hasRequest = TunnelService.hasConnectionRequest();
+        HomeControls.Action action = HomeControls.action(state.name(), awaitingVpnPermission,
+            connectQueued, stopQueued, hasRequest, TunnelService.activeServer != null);
         Glyph glyph = switch (state) {
             case CONNECTED -> Glyph.CHECK;
             case FAILED, BLOCKED -> Glyph.ALERT;
@@ -641,14 +644,14 @@ public final class MainActivity extends Activity {
         power.setGravity(Gravity.CENTER_HORIZONTAL);
         power.setPadding(dp(14), dp(4), dp(14), dp(10));
         power.addView(powerGlyph(glyph, state, moving || retrying), new LinearLayout.LayoutParams(dp(128), dp(128)));
-        if (canStart) {
-            String action = state == TunnelService.State.OFF ? "Подключить" : "Повторить";
-            if (!awaitingVpnPermission) clickable(power, this::connect);
-            power.setEnabled(!awaitingVpnPermission);
-            power.setContentDescription(action);
-            TextView actionText = text(action, 16, accent, true);
-            actionText.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            power.addView(actionText);
+        if (action != HomeControls.Action.NONE) {
+            boolean start = action == HomeControls.Action.CONNECT;
+            clickable(power, start ? this::connect : this::disconnect);
+            power.setContentDescription(start
+                ? (state == TunnelService.State.OFF ? "Подключить" : "Повторить")
+                : (TunnelService.systemAlwaysOn() ? "Открыть системные настройки VPN" : "Отключить"));
+        } else {
+            power.setEnabled(false);
         }
         panel.addView(power, new LinearLayout.LayoutParams(-1, -2));
         TextView status = text(heading, 25, statusColor, true);
@@ -659,6 +662,11 @@ public final class MainActivity extends Activity {
         subtitle.setGravity(Gravity.CENTER);
         add(panel, subtitle, 5);
         add(body, panel, 12);
+        if (HomeControls.canRetryBlocked(state.name(), awaitingVpnPermission, connectQueued, stopQueued, hasRequest)) {
+            Button retry = button("Повторить подключение", card, accent, this::connect);
+            retry.setEnabled(!busy);
+            add(body, retry, 8);
+        }
 
         Xray.Server server = servers.isEmpty() ? null : servers.get(selected);
         LinearLayout serverPanel = row();
