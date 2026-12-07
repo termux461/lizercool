@@ -134,12 +134,52 @@ public final class SubscriptionAudit {
         expectRejected("[]", true);
         expectRejected("{\"outbounds\":[]}", true);
         RoutePolicy policy = checkRoutes();
+        var providerDoc = new JSONObject().put("outbounds", new JSONArray()
+            .put(raw).put(new JSONObject().put("tag", "ru-direct").put("protocol", "freedom"))
+            .put(new JSONObject().put("tag", "deny").put("protocol", "blackhole")))
+            .put("routing", new JSONObject().put("rules", new JSONArray()
+                .put(new JSONObject().put("type", "field").put("domain", new JSONArray().put("full:blocked.ru")).put("outboundTag", "deny"))
+                .put(new JSONObject().put("type", "field").put("domain", new JSONArray().put("domain:yandex.ru").put("full:ya.ru")).put("outboundTag", "ru-direct"))
+                .put(new JSONObject().put("type", "field").put("ip", new JSONArray().put("93.158.134.0/24")).put("outboundTag", "ru-direct"))
+                .put(new JSONObject().put("type", "field").put("domain", new JSONArray().put("domain:example.org")).put("port", "443").put("outboundTag", "ru-direct"))));
+        var providerServer = Xray.parseServers(providerDoc.toString()).get(0);
+        check(providerServer.routing().partial() && providerServer.routing().rules().size() == 3,
+            "Only safe destination rules imported, conditional rule is not broadened");
+        var providerPolicy = policy.withProvider(providerServer.routing());
+        var importedProviderRules = providerPolicy.effectiveRules(true);
+        check(importedProviderRules.getJSONObject(0).getString("outboundTag").equals("blocked")
+            && importedProviderRules.getJSONObject(1).getJSONArray("domain").getString(1).equals("full:ya.ru")
+            && importedProviderRules.getJSONObject(2).getJSONArray("ip").getString(0).equals("93.158.134.0/24")
+            && !importedProviderRules.toString().contains("domain:example.org"), "Provider tags and priority survive Kill Switch");
+        check(providerPolicy.withCatalog(RoutePolicy.Catalog.bundled()).provider.equals(providerServer.routing()),
+            "API refresh must not erase subscription routing");
+        var unknownRestriction = new RoutePolicy.ProviderRouting(providerServer.routing().rules(), true, true);
+        var strictGuard = policy.withProvider(unknownRestriction).effectiveRules(true);
+        check(strictGuard.length() == 1 && strictGuard.getJSONObject(0).getString("outboundTag").equals("blocked"),
+            "Unrecognized restrictive provider conditions fail closed during guard");
         var profiles = new JSONObject();
         for (var service : RoutePolicy.Service.values()) profiles.put(service.name(), new JSONArray(service.domains));
         var catalog = new JSONObject().put("schema", 1).put("revision", 1).put("services", profiles);
         catalog.put("directCidrs", new JSONArray().put("93.158.134.0/24"));
+        catalog.put("directDomains", new JSONArray().put("example.org"));
+        catalog.put("proxyDomains", new JSONArray().put("foreign.example.net"));
+        catalog.put("blockDomains", new JSONArray().put("blocked.example.net"));
         var catalogPolicy = policy.withCatalog(RoutePolicy.Catalog.parse(catalog));
-        check(catalogPolicy.effectiveRules(true).toString().contains("93.158.134.0/24"), "Reviewed IP-only routes survive guard");
+        var online = catalogPolicy.effectiveRules(false);
+        var offline = catalogPolicy.effectiveRules(true);
+        check(online.getJSONObject(0).getString("outboundTag").equals("blocked")
+            && online.getJSONObject(1).getString("outboundTag").equals("vpn")
+            && offline.getJSONObject(1).getString("outboundTag").equals("blocked")
+            && offline.toString().contains("93.158.134.0/24") && offline.toString().contains("domain:example.org"),
+            "Provider exceptions precede direct routes, and approved routes survive guard");
+        for (String invalidDirectHost : Arrays.asList("dns.google", "example.net", "*.example.org")) {
+            catalog.put("directDomains", new JSONArray().put(invalidDirectHost));
+            try {
+                RoutePolicy.Catalog.parse(catalog);
+                throw new AssertionError("Invalid direct domain accepted: " + invalidDirectHost);
+            } catch (org.json.JSONException expected) { /* rejected */ }
+        }
+        catalog.put("directDomains", new JSONArray().put("example.org"));
         for (String denied : Arrays.asList("0.0.0.0/0", "::/0", "10.0.0.0/16", "127.0.0.0/16",
                 "100.64.0.0/16", "224.0.0.0/16", "8.8.8.8/32", "8.8.0.0/16", "77.88.8.0/24",
                 "93.158.134.1/24", "2001:db8::/32", "fc00::/32", "2606:4700:4700::/48", "64:ff9b::/96")) {
@@ -154,6 +194,14 @@ public final class SubscriptionAudit {
         Xray.PeerLookup dualStack = host -> new InetAddress[]{ipv6, ipv4};
         checkNullXhttpExtra(xhttp, policy, dualStack, args.length == 1 ? Path.of(args[0]) : null);
         var resolvedProbe = Xray.resolveServer(results.get(0).outbound(), dualStack);
+        if (args.length == 1) {
+            var directory = Path.of(args[0]);
+            var resolvedProvider = Xray.resolveServer(providerServer.outbound(), dualStack);
+            Files.writeString(directory.resolve("provider-online.json"), Xray.config(resolvedProvider, providerPolicy, 17, 18081, "fixture").toString());
+            Files.writeString(directory.resolve("provider-guard.json"), Xray.guardConfig(providerPolicy, 17, null, 0, "").toString());
+            Files.writeString(directory.resolve("provider-preflight.json"), Xray.guardConfig(providerPolicy, 17, resolvedProvider, 18081, "fixture").toString());
+            Files.writeString(directory.resolve("provider-strict.json"), Xray.guardConfig(policy.withProvider(unknownRestriction), 17, null, 0, "").toString());
+        }
         var preflight = Xray.preflightConfig(resolvedProbe, 18081, "fixture");
         check(preflight.optJSONObject("env") == null && preflight.getJSONArray("inbounds").length() == 1
             && preflight.getJSONArray("inbounds").getJSONObject(0).getString("listen").equals("127.0.0.1"),
@@ -190,6 +238,7 @@ public final class SubscriptionAudit {
                 "Mandatory Russian rules precede local overrides");
             var dnsOut = config.getJSONArray("outbounds").getJSONObject(2);
             check(dnsOut.getJSONObject("settings").getJSONArray("rules").getJSONObject(0).getString("qType").equals("1,28")
+                && dnsOut.getJSONObject("settings").getJSONArray("rules").getJSONObject(1).getInt("rCode") == 0
                 && dnsOut.getJSONObject("streamSettings").getJSONObject("sockopt").getString("dialerProxy").equals("vpn"),
                 "Address DNS uses DoH and other query types can only dial the public resolver via VLESS");
             check(config.getJSONObject("dns").getJSONArray("servers").getString(0).equals("https://dns.google/dns-query")
@@ -203,7 +252,8 @@ public final class SubscriptionAudit {
                 && "direct".equals(localRules.getJSONObject(0).getString("outboundTag")), "DNS is handled before direct rules");
             var split = config.getJSONObject("dns");
             check(split.getBoolean("disableFallbackIfMatch")
-                && split.getJSONArray("servers").getJSONObject(1).getBoolean("skipFallback"), "DNS cannot fall back across classes");
+                && split.getJSONArray("servers").getJSONObject(1).getBoolean("skipFallback")
+                && split.getJSONArray("servers").getJSONObject(1).getBoolean("finalQuery"), "DNS cannot fall back across classes");
             var guard = Xray.guardConfig(policy, 17, null, 0, "");
             var guardOut = guard.getJSONArray("outbounds");
             var guardRules = guard.getJSONObject("routing").getJSONArray("rules");

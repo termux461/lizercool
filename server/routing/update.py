@@ -157,7 +157,33 @@ def reviewed_cidrs(values):
     return sorted(result)
 
 
-def update(output, revision_floor=0, allow_route_removal=False, direct_cidrs=None):
+PUBLIC_DNS_DOMAINS = {"dns.google", "cloudflare-dns.com", "one.one.one.one", "dns.quad9.net", "quad9.net", "dns.adguard.com", "adguard-dns.com", "dns.nextdns.io", "nextdns.io", "dot.dns.yandex.net"}
+PROVIDER_FIELDS = ("directDomains", "proxyDomains", "blockDomains")
+
+
+def provider_domains(value):
+    if not isinstance(value, list) or len(value) > 1024:
+        raise ValueError("Invalid provider domain list")
+    result = set()
+    for host in value:
+        if not isinstance(host, str) or hostname(host) != host:
+            raise ValueError("Provider domains must be canonical ASCII FQDNs")
+        result.add(host)
+    return sorted(result)
+
+
+def provider_routes(value):
+    if not isinstance(value, dict) or set(value) - set(PROVIDER_FIELDS):
+        raise ValueError("Invalid provider routes")
+    result = {key: provider_domains(value.get(key, [])) for key in PROVIDER_FIELDS}
+    for host in result["directDomains"]:
+        for denied in PUBLIC_DNS_DOMAINS | set(result["proxyDomains"]) | set(result["blockDomains"]):
+            if host == denied or host.endswith("." + denied) or denied.endswith("." + host):
+                raise ValueError("Conflicting or public DNS direct domain")
+    return result
+
+
+def update(output, revision_floor=0, allow_route_removal=False, direct_cidrs=None, routes=None):
     seed = read_json(Path(__file__).with_name("seed.json"))["services"]
     state_path = output.with_suffix(".state.json")
     with output.with_suffix(".lock").open("a") as lock:
@@ -185,6 +211,8 @@ def update(output, revision_floor=0, allow_route_removal=False, direct_cidrs=Non
         # Keep the previous reviewed list if no explicit replacement was supplied.
         catalog["directCidrs"] = reviewed_cidrs(previous.get("directCidrs", []) if direct_cidrs is None
             else json.loads(direct_cidrs.read_text(encoding="utf-8")))
+        catalog.update(provider_routes({key: previous.get(key, []) for key in PROVIDER_FIELDS}
+            if routes is None else json.loads(routes.read_text(encoding="utf-8"))))
         portals = len(source)
         entries = sum(map(len, source.values()))
         if (portals < MIN_PORTALS or portals * 4 < state.get("portals", 0) * 3
@@ -224,5 +252,6 @@ if __name__ == "__main__":
     parser.add_argument("--revision-floor", type=int, default=0, help="Last published revision if restoring without backups")
     parser.add_argument("--allow-route-removal", action="store_true", help="Approve a reviewed reduction of published routes")
     parser.add_argument("--direct-cidrs", type=Path, help="JSON array of manually reviewed dedicated Russian service CIDRs")
+    parser.add_argument("--routes", type=Path, help="Reviewed JSON object with directDomains, proxyDomains and blockDomains")
     args = parser.parse_args()
-    update(args.output, args.revision_floor, args.allow_route_removal, args.direct_cidrs)
+    update(args.output, args.revision_floor, args.allow_route_removal, args.direct_cidrs, args.routes)

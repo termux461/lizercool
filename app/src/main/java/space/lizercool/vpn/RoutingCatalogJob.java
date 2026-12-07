@@ -48,7 +48,9 @@ public final class RoutingCatalogJob extends JobService {
         active.put(id, params);
         tasks.put(id, io.submit(() -> {
             var store = new SessionStore(this);
-            Result result = refresh(store);
+            var api = new LizercoolApi(store::deviceId, getSystemService(android.net.ConnectivityManager.class),
+                "", () -> true);
+            Result result = refresh(store, api);
             main.post(() -> {
                 if (active.get(id) != params) return;
                 active.remove(id);
@@ -65,7 +67,7 @@ public final class RoutingCatalogJob extends JobService {
         return true;
     }
 
-    private static Result refresh(SessionStore store) {
+    private static Result refresh(SessionStore store, LizercoolApi api) {
         if (store.routingCatalogAuthRequired()) return Result.PAUSE;
         var session = store.session();
         if (session.unavailable()) return Result.RETRY;
@@ -73,17 +75,22 @@ public final class RoutingCatalogJob extends JobService {
         if (cookie.isEmpty()) return Result.PAUSE;
         if (store.catalogDelay(System.currentTimeMillis()) > 0) return Result.COMPLETE;
         try {
-            String raw = LizercoolApi.routingCatalog(cookie);
+            String raw = api.routingCatalog(cookie);
             if (!Thread.currentThread().isInterrupted()) {
                 store.acceptCatalogForSession(cookie, raw, System.currentTimeMillis());
+                VpnLog.add(VpnLog.Event.CATALOG_OK);
                 TunnelService.catalogChanged();
             }
             return Result.COMPLETE;
         } catch (LizercoolApi.Failure error) {
-            if (error.code != 401) return Result.RETRY;
+            if (error.code != 401) {
+                VpnLog.add(VpnLog.Event.CATALOG_FAILED);
+                return Result.RETRY;
+            }
             store.rejectRoutingCatalogSession(cookie);
             return Result.PAUSE;
         } catch (IOException | org.json.JSONException | IllegalArgumentException unavailable) {
+            VpnLog.add(VpnLog.Event.CATALOG_FAILED);
             return Result.RETRY;
         }
     }

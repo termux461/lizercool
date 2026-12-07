@@ -33,5 +33,7 @@ class RoutingAuthorizationTest(unittest.TestCase):
                 self.assertEqual(reply.json(), {"schema": 1})
                 self.assertEqual(reply.headers["cache-control"], "private, no-store")
                 self.assertEqual(reply.headers["vary"], "Cookie")
+                path.write_bytes(b"x" * 65537)
+                self.assertEqual(client.get(route).status_code, 503)
                 sessions.clear()
                 self.assertEqual(client.get(route).status_code, 401)

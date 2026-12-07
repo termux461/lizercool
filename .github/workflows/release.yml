@@ -62,7 +62,7 @@ jobs:
       - name: Run host and routing tests before signing
         run: |
           ./tools/test-handoff.sh
-          ./tools/test-json.sh
+          bash ./tools/test-native-config.sh
           python3 -m venv "$RUNNER_TEMP/routing-tests"
           "$RUNNER_TEMP/routing-tests/bin/python" -m pip install 'fastapi==0.115.12' 'httpx==0.28.1'
           "$RUNNER_TEMP/routing-tests/bin/python" -m unittest server.routing.test_update server.routing.test_api -v
