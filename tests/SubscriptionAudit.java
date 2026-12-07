@@ -149,11 +149,11 @@ public final class SubscriptionAudit {
             && offline.getJSONObject(1).getString("outboundTag").equals("blocked")
             && offline.toString().contains("93.158.134.0/24") && offline.toString().contains("domain:example.org"),
             "Provider exceptions precede direct routes, and approved routes survive guard");
-        for (String invalid : Arrays.asList("dns.google", "example.net", "*.example.org")) {
-            catalog.put("directDomains", new JSONArray().put(invalid));
+        for (String invalidDirectHost : Arrays.asList("dns.google", "example.net", "*.example.org")) {
+            catalog.put("directDomains", new JSONArray().put(invalidDirectHost));
             try {
                 RoutePolicy.Catalog.parse(catalog);
-                throw new AssertionError("Invalid direct domain accepted: " + invalid);
+                throw new AssertionError("Invalid direct domain accepted: " + invalidDirectHost);
             } catch (org.json.JSONException expected) { /* rejected */ }
         }
         catalog.put("directDomains", new JSONArray().put("example.org"));
