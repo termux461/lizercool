@@ -392,8 +392,7 @@ final class Xray {
                 .put("destOverride", new JSONArray().put("http").put("tls").put("quic")));
         JSONArray inbounds = new JSONArray().put(tun).put(probeInbound(probePort,
             new JSONArray().put(new JSONObject().put("user", probeUser(0)).put("pass", password))));
-        JSONArray outbounds = new JSONArray().put(server.outbound()).put(new JSONObject().put("tag", "direct")
-            .put("protocol", "freedom")).put(dnsOutbound(policy, false))
+        JSONArray outbounds = new JSONArray().put(server.outbound()).put(directOutbound()).put(dnsOutbound(policy, false))
             .put(new JSONObject().put("tag", "blocked").put("protocol", "blackhole"));
         JSONArray routes = new JSONArray().put(new JSONObject().put("type", "field").put("port", "53")
             .put("inboundTag", new JSONArray().put("tun")).put("outboundTag", "dns-out"))
@@ -416,6 +415,13 @@ final class Xray {
             .put("routing", new JSONObject().put("domainStrategy", "AsIs").put("rules", routes))
             .put("dns", splitDns(policy, hosts))
             .put("log", new JSONObject().put("loglevel", "none").put("access", "none").put("error", "none"));
+    }
+
+    // Use the same resolver for named DIRECT destinations in both modes.
+    // routeOnly in the online profile still preserves literal destination IPs.
+    private static JSONObject directOutbound() throws JSONException {
+        return new JSONObject().put("tag", "direct").put("protocol", "freedom")
+            .put("streamSettings", new JSONObject().put("sockopt", new JSONObject().put("domainStrategy", "ForceIP")));
     }
 
     private static final String DOMESTIC_HOST = "common.dot.dns.yandex.net";
@@ -465,9 +471,7 @@ final class Xray {
                 .put("destOverride", new JSONArray().put("http").put("tls").put("quic")));
         var inbounds = new JSONArray().put(tun);
         var outbounds = new JSONArray().put(new JSONObject().put("tag", "blocked").put("protocol", "blackhole"))
-            .put(new JSONObject().put("tag", "direct").put("protocol", "freedom")
-                .put("streamSettings", new JSONObject().put("sockopt", new JSONObject().put("domainStrategy", "ForceIP"))))
-            .put(dnsOutbound(policy, true));
+            .put(directOutbound()).put(dnsOutbound(policy, true));
         var routes = new JSONArray().put(taggedRoute("dns-domestic", "direct"))
             .put(taggedRoute("dns-query", "blocked"))
             .put(new JSONObject().put("type", "field").put("inboundTag", new JSONArray().put("tun"))
