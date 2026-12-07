@@ -495,8 +495,11 @@ public final class TunnelService extends VpnService {
             if (fingerprint.isEmpty()) store.selectedServer(session, server.fingerprint());
             if (confirmed != null) {
                 lastProvider = server.routing();
-                if (routingChanged || !authorized) VpnLog.add(lastProvider.partial() ? VpnLog.Event.PROVIDER_PARTIAL :
-                    lastProvider.rules().isEmpty() ? VpnLog.Event.PROVIDER_EMPTY : VpnLog.Event.PROVIDER_ROUTING);
+                if (routingChanged || !authorized) {
+                    VpnLog.add(lastProvider.partial() ? VpnLog.Event.PROVIDER_PARTIAL :
+                        lastProvider.rules().isEmpty() ? VpnLog.Event.PROVIDER_EMPTY : VpnLog.Event.PROVIDER_ROUTING);
+                    if (lastProvider.torrentBypassIgnored()) VpnLog.add(VpnLog.Event.PROVIDER_TORRENT_IGNORED);
+                }
             }
             current = new Request(server, server.fingerprint(), current.policy.withProvider(lastProvider), next, session);
             activeServer = server;
@@ -1033,47 +1036,81 @@ public final class TunnelService extends VpnService {
         }
     }
 
-    // Only a fixed public endpoint; no browsing history, URLs from users, or credentials.
-    // Do not use the forced-VPN health proxy for this test.
+    // Fixed public endpoints only. No browsing history or credentials in logs.
     private void diagnoseDomesticHttps(Health probe) {
         Network vpn = networkManager.getActiveNetwork();
         Network physical = probe.path.network();
         if (vpn == null || !routesInstalled(vpn)) return;
         peerDnsIo.execute(() -> {
-            if (probe.cancellation.cancelled()) return;
-            VpnLog.Event tunnelResult = domesticHttps(vpn, false);
-            if (probe.cancellation.cancelled()) return;
-            VpnLog.Event physicalResult = domesticHttps(physical, true);
-            execute(() -> {
-                if (disposed || health != probe || stopQueued || state != State.CONNECTED) return;
-                VpnLog.add(tunnelResult);
-                VpnLog.add(physicalResult);
-            });
+            for (String host : new String[]{"ya.ru", "yandex.ru"}) {
+                if (probe.cancellation.cancelled()) return;
+                var tunnelResult = domesticHttps(vpn, host, false);
+                if (probe.cancellation.cancelled()) return;
+                var physicalResult = domesticHttps(physical, host, true);
+                execute(() -> {
+                    if (disposed || health != probe || stopQueued || state != State.CONNECTED) return;
+                    VpnLog.add(tunnelResult.event, tunnelResult.detail);
+                    VpnLog.add(physicalResult.event, physicalResult.detail);
+                });
+            }
         });
     }
 
-    private static VpnLog.Event domesticHttps(Network network, boolean physical) {
-        java.net.HttpURLConnection c = null;
+    private record DomesticResult(VpnLog.Event event, String detail) {}
+    private static final java.util.Set<String> DOMESTIC_PROBE_HOSTS =
+        java.util.Set.of("ya.ru", "www.ya.ru", "yandex.ru", "www.yandex.ru", "yandex.com", "www.yandex.com");
+
+    private static DomesticResult domesticHttps(Network network, String host, boolean physical) {
+        String label = host;
+        int redirects = 0;
         try {
-            c = (java.net.HttpURLConnection) network.openConnection(new URL("https://ya.ru/"), java.net.Proxy.NO_PROXY);
-            c.setInstanceFollowRedirects(false);
-            c.setUseCaches(false);
-            c.setConnectTimeout(4500);
-            c.setReadTimeout(4500);
-            c.setRequestMethod("HEAD");
-            int status = c.getResponseCode();
-            if (status >= 100 && status <= 599)
-                return physical ? VpnLog.Event.RU_PHYSICAL_OK : VpnLog.Event.RU_TUN_HTTPS_OK;
+            URL target = new URL("https://" + host + "/");
+            for (int i = 0; i < 4; i++) {
+                java.net.HttpURLConnection c = null;
+                try {
+                    c = (java.net.HttpURLConnection) network.openConnection(target, java.net.Proxy.NO_PROXY);
+                    c.setInstanceFollowRedirects(false);
+                    c.setUseCaches(false);
+                    c.setConnectTimeout(4500);
+                    c.setReadTimeout(4500);
+                    c.setRequestMethod("GET");
+                    c.setRequestProperty("Accept", "text/html");
+                    int status = c.getResponseCode();
+                    if (status >= 200 && status < 300) {
+                        try (var body = c.getInputStream()) { body.read(); }
+                        return new DomesticResult(physical ? VpnLog.Event.RU_PHYSICAL_OK : VpnLog.Event.RU_TUN_HTTPS_OK,
+                            label + " · HTTP " + status + " · переходов " + redirects);
+                    }
+                    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                        String location = c.getHeaderField("Location");
+                        if (location != null) {
+                            URL next = new URL(target, location);
+                            if ("https".equals(next.getProtocol()) && next.getUserInfo() == null
+                                    && (next.getPort() == -1 || next.getPort() == 443)
+                                    && DOMESTIC_PROBE_HOSTS.contains(next.getHost().toLowerCase(java.util.Locale.ROOT))) {
+                                redirects++;
+                                target = next;
+                                continue;
+                            }
+                        }
+                        return new DomesticResult(physical ? VpnLog.Event.RU_PHYSICAL_HTTP : VpnLog.Event.RU_TUN_HTTP,
+                            label + " · HTTP " + status + " · переход не проверен");
+                    }
+                    return new DomesticResult(physical ? VpnLog.Event.RU_PHYSICAL_HTTP : VpnLog.Event.RU_TUN_HTTP,
+                        label + " · HTTP " + status);
+                } finally {
+                    if (c != null) c.disconnect();
+                }
+            }
+            return new DomesticResult(physical ? VpnLog.Event.RU_PHYSICAL_HTTP : VpnLog.Event.RU_TUN_HTTP,
+                label + " · превышен лимит переходов");
         } catch (java.net.UnknownHostException failure) {
-            return physical ? VpnLog.Event.RU_PHYSICAL_DNS : VpnLog.Event.RU_TUN_DNS;
+            return new DomesticResult(physical ? VpnLog.Event.RU_PHYSICAL_DNS : VpnLog.Event.RU_TUN_DNS, label);
         } catch (javax.net.ssl.SSLException failure) {
-            return physical ? VpnLog.Event.RU_PHYSICAL_TLS : VpnLog.Event.RU_TUN_TLS;
+            return new DomesticResult(physical ? VpnLog.Event.RU_PHYSICAL_TLS : VpnLog.Event.RU_TUN_TLS, label);
         } catch (IOException | RuntimeException failure) {
-            // Do not expose raw exception messages; they can contain addresses.
-        } finally {
-            if (c != null) c.disconnect();
+            return new DomesticResult(physical ? VpnLog.Event.RU_PHYSICAL_FAILED : VpnLog.Event.RU_TUN_HTTPS_FAILED, label);
         }
-        return physical ? VpnLog.Event.RU_PHYSICAL_FAILED : VpnLog.Event.RU_TUN_HTTPS_FAILED;
     }
 
     private static boolean isPreferred(NetworkCapabilities caps) {

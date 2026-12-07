@@ -1529,14 +1529,14 @@ public final class MainActivity extends Activity {
         add(body, button("Скопировать логи", card, accent, this::copyLogs), 12);
         add(body, button("Очистить логи", card, accent, () -> { VpnLog.clear(); render(); }), 8);
         for (var entry : entries) {
-            add(body, card(entry.event().label, entry.time(), card), 8);
+            add(body, card(entry.label(), entry.time(), card), 8);
         }
     }
 
     private void copyLogs() {
         var content = new StringBuilder();
         for (var entry : VpnLog.snapshot()) {
-            content.append(entry.time()).append("  ").append(entry.event().label).append('\n');
+            content.append(entry.time()).append("  ").append(entry.label()).append('\n');
         }
         getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Lizercool", content.toString()));
         if (Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Логи скопированы", Toast.LENGTH_SHORT).show();

@@ -265,7 +265,10 @@ final class RoutePolicy {
             ips = Collections.unmodifiableList(new ArrayList<>(ips));
         }
     }
-    record ProviderRouting(List<ProviderRule> rules, boolean partial, boolean restrictiveUnsupported) {
+    record ProviderRouting(List<ProviderRule> rules, boolean partial, boolean restrictiveUnsupported, boolean torrentBypassIgnored) {
+        ProviderRouting(List<ProviderRule> rules, boolean partial, boolean restrictiveUnsupported) {
+            this(rules, partial, restrictiveUnsupported, false);
+        }
         static final ProviderRouting EMPTY = new ProviderRouting(Collections.emptyList(), false, false);
         ProviderRouting { rules = Collections.unmodifiableList(new ArrayList<>(rules)); }
     }
@@ -280,6 +283,7 @@ final class RoutePolicy {
         String selectedTag = selected.optString("tag");
         boolean partial = routing.has("balancers");
         boolean restrictiveUnsupported = partial;
+        boolean torrentBypassIgnored = false;
         for (int i = 0; i < outbounds.length(); i++) {
             JSONObject ob = outbounds.getJSONObject(i);
             String tag = ob.optString("tag");
@@ -302,6 +306,16 @@ final class RoutePolicy {
             if (tag == null || tag.isEmpty()) { partial = true; restrictiveUnsupported = true; continue; }
             var domains = rule.optJSONArray("domain");
             var ips = rule.optJSONArray("ip");
+            // The provider template can request unrestricted P2P bypass. It
+            // conflicts with the RU/LAN-only policy. Recognize it explicitly,
+            // do not import it, and report it separately from unknown rules.
+            var protocols = rule.optJSONArray("protocol");
+            if (tag.equals("direct") && domains == null && ips == null && protocols != null
+                    && protocols.length() == 1 && "bittorrent".equals(protocols.optString(0))
+                    && rule.length() == 3 && "field".equals(rule.optString("type"))) {
+                torrentBypassIgnored = true;
+                continue;
+            }
             // Preserve AND semantics: never turn a conditional rule into an unrestricted one.
             boolean simple = true;
             for (var keys = rule.keys(); keys.hasNext();) {
@@ -376,7 +390,7 @@ final class RoutePolicy {
             }
             if (!names.isEmpty() || !addresses.isEmpty()) rules.add(new ProviderRule(tag, names, addresses));
         }
-        return new ProviderRouting(rules, partial, restrictiveUnsupported);
+        return new ProviderRouting(rules, partial, restrictiveUnsupported, torrentBypassIgnored);
     }
 
     List<String> providerDomains(ProviderRule rule) {

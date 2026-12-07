@@ -388,7 +388,7 @@ final class Xray {
         JSONArray gateways = new JSONArray().put("10.77.0.1/30").put("fd77::1/126");
         JSONObject tun = new JSONObject().put("tag", "tun").put("protocol", "tun")
             .put("settings", new JSONObject().put("name", "lizercool0").put("mtu", 1400).put("gateway", gateways))
-            .put("sniffing", new JSONObject().put("enabled", true).put("routeOnly", true)
+            .put("sniffing", new JSONObject().put("enabled", true).put("routeOnly", false)
                 .put("destOverride", new JSONArray().put("http").put("tls").put("quic")));
         JSONArray inbounds = new JSONArray().put(tun).put(probeInbound(probePort,
             new JSONArray().put(new JSONObject().put("user", probeUser(0)).put("pass", password))));
@@ -418,7 +418,8 @@ final class Xray {
     }
 
     // Use the same resolver for named DIRECT destinations in both modes.
-    // routeOnly in the online profile still preserves literal destination IPs.
+    // Both profiles use the template's routeOnly=false: a recognized HTTP/TLS/QUIC
+    // hostname is the actual destination. Unrecognized traffic keeps its IP.
     private static JSONObject directOutbound() throws JSONException {
         return new JSONObject().put("tag", "direct").put("protocol", "freedom")
             .put("streamSettings", new JSONObject().put("sockopt", new JSONObject().put("domainStrategy", "ForceIP")));

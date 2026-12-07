@@ -120,6 +120,12 @@ try:
                     if actual != expected:
                         raise AssertionError(f"{profile}: {name}, literal={literal}, expected={expected}, actual={actual}")
                     print(f"Native traffic {profile}: {name} literal={literal} expected={expected} OK", flush=True)
+                # Browser's cached IP deliberately differs from the correct DNS answer.
+                # Host sniffing must replace it rather than dial the stale address.
+                expected = profile != "strict"
+                if request(port, "127.0.0.2", "ya.ru", server.server_port, True) != expected:
+                    raise AssertionError(f"{profile}: stale IP must be replaced only for allowed domain")
+                print(f"Native stale IP {profile}: expected={expected} OK", flush=True)
             finally:
                 proc.terminate()
                 try:
