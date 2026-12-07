@@ -1058,7 +1058,8 @@ public final class TunnelService extends VpnService {
 
     private record DomesticResult(VpnLog.Event event, String detail) {}
     private static final java.util.Set<String> DOMESTIC_PROBE_HOSTS =
-        java.util.Set.of("ya.ru", "www.ya.ru", "yandex.ru", "www.yandex.ru", "yandex.com", "www.yandex.com");
+        java.util.Collections.unmodifiableSet(new java.util.HashSet<>(java.util.Arrays.asList(
+            "ya.ru", "www.ya.ru", "yandex.ru", "www.yandex.ru", "yandex.com", "www.yandex.com")));
 
     private static DomesticResult domesticHttps(Network network, String host, boolean physical) {
         String label = host;
