@@ -1,6 +1,8 @@
 """Include router in the registration site's FastAPI application."""
+import json
 import os
 from pathlib import Path
+from .update import validate_catalog
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 
@@ -20,11 +22,8 @@ def create_router(require_user):
         if len(body) > 65536:
             raise HTTPException(503, "Routing catalog exceeds size limit", headers=headers)
         try:
-            import json
-            parsed = json.loads(body)
-            if not isinstance(parsed, dict) or type(parsed.get("schema")) is not int or parsed["schema"] != 1:
-                raise ValueError("Invalid catalog schema")
-        except (ValueError, UnicodeError):
+            validate_catalog(json.loads(body))
+        except (ValueError, UnicodeError, TypeError, RecursionError):
             raise HTTPException(503, "Routing catalog invalid", headers=headers)
         return Response(body, media_type="application/json",
                         headers=headers)
