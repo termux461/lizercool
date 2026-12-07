@@ -146,13 +146,17 @@ public final class SubscriptionAudit {
         check(providerServer.routing().partial() && providerServer.routing().rules().size() == 3,
             "Only safe destination rules imported, conditional rule is not broadened");
         var providerPolicy = policy.withProvider(providerServer.routing());
-        var imported = providerPolicy.effectiveRules(true);
-        check(imported.getJSONObject(0).getString("outboundTag").equals("blocked")
-            && imported.getJSONObject(1).getJSONArray("domain").getString(1).equals("full:ya.ru")
-            && imported.getJSONObject(2).getJSONArray("ip").getString(0).equals("93.158.134.0/24")
-            && !imported.toString().contains("domain:example.org"), "Provider tags and priority survive Kill Switch");
+        var importedProviderRules = providerPolicy.effectiveRules(true);
+        check(importedProviderRules.getJSONObject(0).getString("outboundTag").equals("blocked")
+            && importedProviderRules.getJSONObject(1).getJSONArray("domain").getString(1).equals("full:ya.ru")
+            && importedProviderRules.getJSONObject(2).getJSONArray("ip").getString(0).equals("93.158.134.0/24")
+            && !importedProviderRules.toString().contains("domain:example.org"), "Provider tags and priority survive Kill Switch");
         check(providerPolicy.withCatalog(RoutePolicy.Catalog.bundled()).provider.equals(providerServer.routing()),
             "API refresh must not erase subscription routing");
+        var unknownRestriction = new RoutePolicy.ProviderRouting(providerServer.routing().rules(), true, true);
+        var strictGuard = policy.withProvider(unknownRestriction).effectiveRules(true);
+        check(strictGuard.length() == 1 && strictGuard.getJSONObject(0).getString("outboundTag").equals("blocked"),
+            "Unrecognized restrictive provider conditions fail closed during guard");
         var profiles = new JSONObject();
         for (var service : RoutePolicy.Service.values()) profiles.put(service.name(), new JSONArray(service.domains));
         var catalog = new JSONObject().put("schema", 1).put("revision", 1).put("services", profiles);

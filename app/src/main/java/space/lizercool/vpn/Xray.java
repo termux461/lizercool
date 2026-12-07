@@ -433,7 +433,8 @@ final class Xray {
                 .put("domains", new JSONArray(names)));
         }
         var exceptions = new JSONArray(policy.catalog.proxyMatchers());
-        for (String host : policy.catalog.blockMatchers()) hosts.put(host, "#5");
+        // Block rules are handled by the ordered DNS outbound rules, not static
+        // hosts, which would override an earlier explicit provider exception.
         if (exceptions.length() != 0) servers.put(new JSONObject().put("address", policy.dns.dohUrl())
             .put("tag", "dns-query").put("skipFallback", true).put("finalQuery", true).put("domains", exceptions));
         servers.put(new JSONObject().put("address", "https://" + DOMESTIC_HOST + "/dns-query")
@@ -496,6 +497,9 @@ final class Xray {
 
     private static JSONObject dnsOutbound(RoutePolicy policy, boolean guarding) throws JSONException {
         var rules = new JSONArray();
+        if (guarding && policy.provider.restrictiveUnsupported())
+            return new JSONObject().put("tag", "dns-out").put("protocol", "dns")
+                .put("settings", new JSONObject().put("rules", rules.put(new JSONObject().put("action", "return").put("rCode", 5))));
         for (var rule : policy.provider.rules()) {
             var names = policy.providerDomains(rule);
             if (names.isEmpty()) continue;

@@ -265,8 +265,8 @@ final class RoutePolicy {
             ips = Collections.unmodifiableList(new ArrayList<>(ips));
         }
     }
-    record ProviderRouting(List<ProviderRule> rules, boolean partial) {
-        static final ProviderRouting EMPTY = new ProviderRouting(Collections.emptyList(), false);
+    record ProviderRouting(List<ProviderRule> rules, boolean partial, boolean restrictiveUnsupported) {
+        static final ProviderRouting EMPTY = new ProviderRouting(Collections.emptyList(), false, false);
         ProviderRouting { rules = Collections.unmodifiableList(new ArrayList<>(rules)); }
     }
 
@@ -274,11 +274,12 @@ final class RoutePolicy {
         var routing = document.optJSONObject("routing");
         if (routing == null) return ProviderRouting.EMPTY;
         var input = routing.optJSONArray("rules");
-        if (input == null) return new ProviderRouting(Collections.emptyList(), routing.has("rules") || routing.has("balancers"));
+        if (input == null) return new ProviderRouting(Collections.emptyList(), routing.has("rules") || routing.has("balancers"), routing.has("rules") || routing.has("balancers"));
         var tags = new java.util.HashMap<String, String>();
         var outbounds = document.getJSONArray("outbounds");
         String selectedTag = selected.optString("tag");
         boolean partial = routing.has("balancers");
+        boolean restrictiveUnsupported = partial;
         for (int i = 0; i < outbounds.length(); i++) {
             JSONObject ob = outbounds.getJSONObject(i);
             String tag = ob.optString("tag");
@@ -298,7 +299,7 @@ final class RoutePolicy {
         for (int i = 0; i < input.length(); i++) {
             var rule = input.getJSONObject(i);
             String tag = tags.get(rule.optString("outboundTag"));
-            if (tag == null || tag.isEmpty()) { partial = true; continue; }
+            if (tag == null || tag.isEmpty()) { partial = true; restrictiveUnsupported = true; continue; }
             var domains = rule.optJSONArray("domain");
             var ips = rule.optJSONArray("ip");
             // Preserve AND semantics: never turn a conditional rule into an unrestricted one.
@@ -311,7 +312,11 @@ final class RoutePolicy {
             if (!network.isEmpty() && !network.equals("tcp,udp") && !network.equals("udp,tcp")) simple = false;
             if (rule.has("type") && !rule.optString("type").equals("field")) simple = false;
             if (domains == null && ips == null && simple && tag.equals("vpn") && i == input.length()-1) continue;
-            if (!simple || (domains == null) == (ips == null)) { partial = true; continue; }
+            if (!simple || (domains == null) == (ips == null)) {
+                partial = true;
+                if (!tag.equals("direct")) restrictiveUnsupported = true;
+                continue;
+            }
             var names = new ArrayList<String>();
             var addresses = new ArrayList<String>();
             var list = domains != null ? domains : ips;
@@ -352,10 +357,14 @@ final class RoutePolicy {
                     }
                 } catch (IllegalArgumentException invalid) { usable = false; break; }
             }
-            if (!usable) { partial = true; continue; }
+            if (!usable) {
+                partial = true;
+                if (!tag.equals("direct")) restrictiveUnsupported = true;
+                continue;
+            }
             rules.add(new ProviderRule(tag, names, addresses));
         }
-        return new ProviderRouting(rules, partial);
+        return new ProviderRouting(rules, partial, restrictiveUnsupported);
     }
 
     List<String> providerDomains(ProviderRule rule) {
@@ -573,6 +582,8 @@ final class RoutePolicy {
 
     JSONArray effectiveRules(boolean guarding) throws JSONException {
         var result = new JSONArray();
+        if (guarding && provider.restrictiveUnsupported())
+            return result.put(new JSONObject().put("type", "field").put("network", "tcp,udp").put("outboundTag", "blocked"));
         for (ProviderRule rule : provider.rules) {
             var names = providerDomains(rule);
             var ips = providerIps(rule);
