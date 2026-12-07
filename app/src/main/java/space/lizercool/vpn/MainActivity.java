@@ -1544,9 +1544,7 @@ public final class MainActivity extends Activity {
 
     private void buildRoutes() {
         title("Маршрутизация", "Укажите, какой трафик пойдёт напрямую, а какой через VPN.");
-        var fallback = card("Остальной трафик", policy.fallback.label, pale);
-        clickable(fallback, () -> chooseRoute("Остальной трафик", policy.fallback,
-            action -> savePolicy(policy.withSettings(policy.rules, action, policy.killSwitch, policy.dns))));
+        var fallback = card("Остальной трафик", "Через VPN · обязательный маршрут по умолчанию", pale);
         add(body, fallback, 14);
 
         var dns = card("DNS через VPN", policy.dns.label + " · российские домены через Яндекс.DNS", card);

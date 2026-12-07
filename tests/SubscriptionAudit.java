@@ -134,6 +134,17 @@ public final class SubscriptionAudit {
         expectRejected("[]", true);
         expectRejected("{\"outbounds\":[]}", true);
         RoutePolicy policy = checkRoutes();
+        var profiles = new JSONObject();
+        for (var service : RoutePolicy.Service.values()) profiles.put(service.name(), new JSONArray(service.domains));
+        var catalog = new JSONObject().put("schema", 1).put("revision", 1).put("services", profiles);
+        catalog.put("directCidrs", new JSONArray().put("8.8.8.8/32"));
+        var catalogPolicy = policy.withCatalog(RoutePolicy.Catalog.parse(catalog));
+        check(catalogPolicy.effectiveRules(true).toString().contains("8.8.8.8/32"), "Reviewed IP-only routes survive guard");
+        catalog.put("directCidrs", new JSONArray().put("0.0.0.0/0"));
+        try {
+            RoutePolicy.Catalog.parse(catalog);
+            throw new AssertionError("Default route must never enter direct CIDR allowlist");
+        } catch (org.json.JSONException expected) { /* rejected */ }
         InetAddress ipv4 = InetAddress.getByName("192.0.2.10");
         InetAddress ipv6 = InetAddress.getByName("2001:db8::10");
         Xray.PeerLookup dualStack = host -> new InetAddress[]{ipv6, ipv4};

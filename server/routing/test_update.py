@@ -53,6 +53,13 @@ class CatalogTest(unittest.TestCase):
                 refresh()
             self.assertEqual(output.read_bytes(), previous)
 
+    def test_reviewed_cidrs(self):
+        self.assertEqual(update.reviewed_cidrs(["8.8.8.8/32", "8.8.8.8/32"]), ["8.8.8.8/32"])
+        for invalid in ["0.0.0.0/0", "::/0", "10.0.0.0/8", "192.168.0.0/16",
+                        "8.8.8.8", "8.8.8.9/24", "224.0.0.0/16"]:
+            with self.assertRaises(ValueError):
+                update.reviewed_cidrs([invalid])
+
     def test_revision_floor(self):
         source = {portal: [portal] for portal in update.PRIMARY.values()}
         source.update({f"fixture-{i}.ru": [f"fixture-{i}.ru"] for i in range(75)})

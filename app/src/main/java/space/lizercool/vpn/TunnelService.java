@@ -261,7 +261,7 @@ public final class TunnelService extends VpnService {
                 SocketTarget target = socketTarget;
                 if (target != null && target.service == TunnelService.this && target.network.equals(network)) {
                     socketTarget = null;
-                    if (current == null) queueNetworkChange();
+                    if (current == null || guardNetwork != null) queueNetworkChange();
                     else reconcile();
                 } else {
                     queueNetworkChange();
@@ -407,19 +407,22 @@ public final class TunnelService extends VpnService {
                 return;
             }
             RoutePolicy before = current.policy;
-            next = next.withCatalog(before.catalog); // Keep the current connection on its original catalog revision.
-            current = new Request(current.server, current.fingerprint, next, current.lease, current.session);
+             current = new Request(current.server, current.fingerprint, next, current.lease, current.session);
             if (!authorized) {
                 waitForNetwork("Проверяем подписку и выбранный сервер");
                 reconcile();
                 return;
             }
             if (!next.rules.equals(before.rules) || !next.services.equals(before.services)
-                    || next.fallback != before.fallback || next.dns != before.dns) {
+                    || next.fallback != before.fallback || next.dns != before.dns
+                    || !next.catalog.equals(before.catalog)) {
                 var running = handoff.running();
                 if (running != null) startCore(running);
-                else reconcile();
-            } else if (next.killSwitch != before.killSwitch && !coreRunning) {
+                else {
+                    if (next.killSwitch || systemAlwaysOn()) refreshGuard(next);
+                    reconcile();
+                }
+            } else if (next.killSwitch != before.killSwitch && (guardNetwork != null || !coreRunning)) {
                 waitForNetwork();
             }
         }
@@ -647,8 +650,10 @@ public final class TunnelService extends VpnService {
         if (disposed || networkChange != null) return;
         networkChange = schedule(() -> {
             networkChange = null;
-            if (current != null) reconcile();
-            else if (tun != null && (state == State.BLOCKED || state == State.PROTECTING)) {
+            if (current != null) {
+                if (guardNetwork != null && (current.policy.killSwitch || systemAlwaysOn())) refreshGuard(current.policy);
+                reconcile();
+            } else if (tun != null && (state == State.BLOCKED || state == State.PROTECTING)) {
                 refreshGuard(store.policy());
             }
         }, 120);
@@ -730,6 +735,10 @@ public final class TunnelService extends VpnService {
             if (tun != null && routesInstalled()) return true;
             if (now >= guardRetryAt) {
                 guardRetryAt = now + ROUTE_CONFIRM_TIMEOUT_MS;
+                if (!stopCoreQuietly()) {
+                    stopUnconfirmed("Не удалось восстановить защитный туннель");
+                    return false;
+                }
                 replaceTun(NO_UPSTREAM);
             }
         } catch (IOException | RuntimeException unavailable) {
@@ -897,6 +906,10 @@ public final class TunnelService extends VpnService {
             installBootstrapDns(PROTECTOR, path.dnsServers(), handoff.dnsOffset(path));
             if (preflight) {
                 try (var borrowed = ParcelFileDescriptor.dup(tun.getFileDescriptor())) {
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        int flags = Os.fcntlInt(borrowed.getFileDescriptor(), OsConstants.F_GETFL, 0);
+                        Os.fcntlInt(borrowed.getFileDescriptor(), OsConstants.F_SETFL, flags | OsConstants.O_NONBLOCK);
+                    }
                     var config = Xray.guardConfig(current.policy, borrowed.getFd(), server, port, password);
                     coreRunning = true;
                     Xray.start(config);
@@ -1186,7 +1199,8 @@ public final class TunnelService extends VpnService {
                 selected = entry.getKey();
             }
         }
-        if (selected != null && selected.equals(guardNetwork) && guardPolicy == policy
+        if (selected != null && selected.equals(guardNetwork) && guardPolicy != null
+                && guardPolicy.catalog.equals(policy.catalog) && guardPolicy.dns == policy.dns
                 && socketTarget != null && coreRunning) return;
         if (!stopCoreQuietly()) {
             stopUnconfirmed("Не удалось обновить Kill Switch");
@@ -1222,6 +1236,25 @@ public final class TunnelService extends VpnService {
                 catch (IOException | RuntimeException ignored) { VpnLog.add(VpnLog.Event.PROTECTION_FAILED); }
             }
         }
+    }
+
+    static void catalogChanged() {
+        TunnelService service = runningService;
+        if (service != null) service.execute(() -> {
+            if (service.disposed || stopQueued) return;
+            var next = service.store.policy();
+            if (service.current == null) {
+                if (service.tun != null && (state == State.BLOCKED || state == State.PROTECTING))
+                    service.refreshGuard(next);
+                return;
+            }
+            var old = service.current;
+            if (old.policy.catalog.equals(next.catalog)) return;
+            service.current = new Request(old.server, old.fingerprint, old.policy.withCatalog(next.catalog), old.lease, old.session);
+            var running = service.handoff.running();
+            if (running != null && service.authorized) service.startCore(running);
+            else if (old.policy.killSwitch || systemAlwaysOn()) service.refreshGuard(service.current.policy);
+        });
     }
 
     private void confirmBlocked(String reason) {

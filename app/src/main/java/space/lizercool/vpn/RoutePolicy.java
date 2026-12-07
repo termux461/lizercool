@@ -98,11 +98,11 @@ final class RoutePolicy {
         return host.equals(root) || host.endsWith("." + root);
     }
 
-    record Catalog(int revision, Map<Service, List<String>> profiles, List<String> otherDomains) {
+    record Catalog(int revision, Map<Service, List<String>> profiles, List<String> otherDomains, List<String> directCidrs) {
         static Catalog bundled() {
             var profiles = new EnumMap<Service, List<String>>(Service.class);
             for (Service service : Service.values()) profiles.put(service, service.domains);
-            return new Catalog(0, Collections.unmodifiableMap(profiles), Collections.emptyList());
+            return new Catalog(0, Collections.unmodifiableMap(profiles), Collections.emptyList(), Collections.emptyList());
         }
 
         static Catalog parse(JSONObject data) throws JSONException {
@@ -144,7 +144,28 @@ final class RoutePolicy {
                 if (list.length() > 2048) throw new JSONException("Oversized domain list");
                 for (int i = 0; i < list.length(); i++) other.add(catalogHost(list, i));
             }
-            return new Catalog(revision, Collections.unmodifiableMap(profiles), Collections.unmodifiableList(new ArrayList<>(other)));
+            var cidrs = new java.util.TreeSet<String>();
+            if (data.has("directCidrs")) {
+                var list = data.getJSONArray("directCidrs");
+                if (list.length() > 1024) throw new JSONException("Oversized direct CIDR list");
+                for (int i = 0; i < list.length(); i++) {
+                    String value = list.getString(i);
+                    int slash = value.lastIndexOf('/');
+                    if (slash < 1 || !value.substring(slash+1).matches("[0-9]{1,3}"))
+                        throw new JSONException("CIDR prefix required");
+                    int width = value.contains(":") ? 128 : 32;
+                    int bits = Integer.parseInt(value.substring(slash+1));
+                    if (bits < (width == 128 ? 32 : 16) || bits > width)
+                        throw new JSONException("Unsafe direct CIDR prefix");
+                    try {
+                        String normalized = address(value);
+                        if (!normalized.contains("/")) normalized += "/" + width;
+                        cidrs.add(normalized);
+                    } catch (IllegalArgumentException invalid) { throw new JSONException("Invalid direct CIDR", invalid); }
+                }
+            }
+            return new Catalog(revision, Collections.unmodifiableMap(profiles),
+                Collections.unmodifiableList(new ArrayList<>(other)), Collections.unmodifiableList(new ArrayList<>(cidrs)));
         }
 
         private static String catalogHost(JSONArray hosts, int index) throws JSONException {
@@ -302,9 +323,12 @@ final class RoutePolicy {
     // Provider rules take precedence over local overrides. Never use an unreviewed
     // global GeoIP list: shared CDN prefixes can contain non-Russian services.
     JSONArray mandatoryDirectRules() throws JSONException {
-        return new JSONArray()
+        var result = new JSONArray()
             .put(new JSONObject().put("type", "field").put("domain", new JSONArray(catalog.russianDomains())).put("outboundTag", "direct"))
             .put(new JSONObject().put("type", "field").put("ip", new JSONArray(LOCAL_NETWORKS)).put("outboundTag", "direct"));
+        if (!catalog.directCidrs().isEmpty()) result.put(new JSONObject().put("type", "field")
+            .put("ip", new JSONArray(catalog.directCidrs())).put("outboundTag", "direct"));
+        return result;
     }
 
     JSONArray effectiveRules(boolean guarding) throws JSONException {
@@ -314,7 +338,7 @@ final class RoutePolicy {
             for (int i = 0; i < local.length() - 1; i++) result.put(local.get(i));
         }
         return result.put(new JSONObject().put("type", "field").put("network", "tcp,udp")
-            .put("outboundTag", guarding ? "blocked" : fallback.tag));
+            .put("outboundTag", guarding ? "blocked" : "vpn"));
     }
 
     JSONArray xrayRules() throws JSONException {

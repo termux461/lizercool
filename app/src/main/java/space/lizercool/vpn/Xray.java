@@ -446,7 +446,7 @@ final class Xray {
         var inbounds = new JSONArray().put(tun);
         var outbounds = new JSONArray().put(new JSONObject().put("tag", "blocked").put("protocol", "blackhole"))
             .put(new JSONObject().put("tag", "direct").put("protocol", "freedom")
-                .put("settings", new JSONObject().put("domainStrategy", "UseIP")))
+                .put("streamSettings", new JSONObject().put("sockopt", new JSONObject().put("domainStrategy", "ForceIP"))))
             .put(new JSONObject().put("tag", "dns-out").put("protocol", "dns")
                 .put("settings", new JSONObject().put("rules", new JSONArray()
                     .put(new JSONObject().put("qType", "1,28").put("action", "hijack"))
