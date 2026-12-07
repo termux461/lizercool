@@ -77,7 +77,7 @@ public final class RoutingCatalogJob extends JobService {
         try {
             String raw = api.routingCatalog(cookie);
             if (!Thread.currentThread().isInterrupted()) {
-                store.acceptCatalogForSession(cookie, raw, System.currentTimeMillis());
+                if (!store.acceptCatalogForSession(cookie, raw, System.currentTimeMillis())) return Result.PAUSE;
                 VpnLog.add(VpnLog.Event.CATALOG_OK);
                 TunnelService.catalogChanged();
             }
@@ -89,7 +89,7 @@ public final class RoutingCatalogJob extends JobService {
             }
             store.rejectRoutingCatalogSession(cookie);
             return Result.PAUSE;
-        } catch (IOException | org.json.JSONException | IllegalArgumentException unavailable) {
+        } catch (IOException | org.json.JSONException | RuntimeException unavailable) {
             VpnLog.add(VpnLog.Event.CATALOG_FAILED);
             return Result.RETRY;
         }

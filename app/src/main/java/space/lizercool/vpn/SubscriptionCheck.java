@@ -96,12 +96,24 @@ final class SubscriptionCheck {
         private List<Xray.Server> stillAvailable(List<Xray.Server> verified, String retained) {
             if (servers.isEmpty()) return servers;
             // A capped list proves removal only for the specifically requested fingerprint.
-            var available = new HashSet<String>();
-            for (var server : verified) available.add(server.fingerprint());
-            var remaining = new ArrayList<>(servers);
-            boolean removed = remaining.removeIf(server -> !available.contains(server.fingerprint())
-                && (verified.size() < Xray.MAX_SERVERS || retained.equals(server.fingerprint())));
-            return removed ? Collections.unmodifiableList(remaining) : servers;
+            var available = new HashMap<String, Xray.Server>();
+            for (var server : verified) available.put(server.fingerprint(), server);
+            var remaining = new ArrayList<Xray.Server>();
+            boolean changed = false;
+            for (var old : servers) {
+                var fresh = available.get(old.fingerprint());
+                if (fresh != null) {
+                    // Security polls may change routing or labels without
+                    // changing the transport fingerprint or the list ordering.
+                    if (!old.equals(fresh)) changed = true;
+                    remaining.add(old.equals(fresh) ? old : fresh);
+                } else if (verified.size() < Xray.MAX_SERVERS || retained.equals(old.fingerprint())) {
+                    changed = true;
+                } else {
+                    remaining.add(old);
+                }
+            }
+            return changed ? Collections.unmodifiableList(remaining) : servers;
         }
     }
 
@@ -129,7 +141,14 @@ final class SubscriptionCheck {
             else store.recordSubscription(session, result, retainFingerprint, listeners.stream().anyMatch(Observer::forceCatalog),
                 SystemClock.elapsedRealtime());
             try {
-                for (var observer : listeners) observer.callback.accept(result);
+                for (var observer : listeners) {
+                    try { observer.callback.accept(result); }
+                    catch (RuntimeException failure) {
+                        // A destroyed UI or a failed observer must not prevent
+                        // the VPN service from receiving the authorization result.
+                        VpnLog.add(VpnLog.Event.WORKER_FAILED);
+                    }
+                }
             } finally {
                 if (result.sessionExpired) store.clearSession(session);
             }

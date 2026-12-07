@@ -274,9 +274,13 @@ final class SessionStore {
         }
     }
 
-    void acceptCatalogForSession(String cookie, String raw, long now) throws org.json.JSONException {
+    boolean acceptCatalogForSession(String cookie, String raw, long now) throws org.json.JSONException {
         synchronized (SESSION_LOCK) {
-            if (currentCatalogSession(cookie)) acceptCatalog(raw, now);
+            // A response from an old, logged-out or revoked session is not a
+            // successful refresh and must not trigger a restart of the tunnel.
+            if (cookie.isEmpty() || !currentCatalogSession(cookie) || revokedSessions.contains(cookie)) return false;
+            acceptCatalog(raw, now);
+            return true;
         }
     }
 

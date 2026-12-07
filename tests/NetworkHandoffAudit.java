@@ -184,6 +184,9 @@ public final class NetworkHandoffAudit {
         var handoff = new NetworkHandoff<String>();
         var path = new NetworkHandoff.Path<>("wifi", List.of("192.0.2.1:53", "192.0.2.2:53"), "wifi0", Set.of(), Set.of());
         handoff.begin();
+        var noDns = new NetworkHandoff.Path<>("empty", List.of(), "empty0", Set.of(), Set.of());
+        handoff.failed(noDns, false, 0);
+        if (handoff.dnsOffset(noDns) != 0) throw new AssertionError("Empty DNS list must not crash retry");
         if (handoff.dnsOffset(path) != 0) throw new AssertionError("Start with the network's primary resolver");
         handoff.failed(path, true, 0);
         if (handoff.dnsOffset(path) != 1) throw new AssertionError("Try the backup after a failed attempt");
