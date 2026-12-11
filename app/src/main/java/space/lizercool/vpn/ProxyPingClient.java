@@ -26,7 +26,11 @@ final class ProxyPingClient {
 
     void start(Network network, ArrayList<String> outbounds, PingEndpoint endpoint, boolean protect, long deadline,
                Consumer<int[]> result) {
-        if (pending != null) return;
+        if (pending != null) {
+            int[] delays = failedDelays(outbounds.size(), ProxyPingService.ERROR);
+            main.post(() -> result.accept(delays));
+            return;
+        }
         var data = new Bundle();
         data.putParcelable(ProxyPingService.NETWORK, network);
         data.putStringArrayList(ProxyPingService.OUTBOUNDS, outbounds);
@@ -62,6 +66,12 @@ final class ProxyPingClient {
 
     void cancel() {
         if (pending != null) pending.close(true);
+    }
+
+    private static int[] failedDelays(int count, int error) {
+        var delays = new int[count];
+        Arrays.fill(delays, error);
+        return delays;
     }
 
     private final class Request implements ServiceConnection {
@@ -102,9 +112,7 @@ final class ProxyPingClient {
         @Override public void onNullBinding(ComponentName name) { fail(ProxyPingService.ERROR); }
 
         void fail(int error) {
-            var delays = new int[count];
-            Arrays.fill(delays, error);
-            finish(delays, true);
+            finish(failedDelays(count, error), true);
         }
 
         void finish(int[] delays) {

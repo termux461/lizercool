@@ -79,6 +79,7 @@ public final class MainActivity extends Activity {
     private static final int INSTALL_UPDATE = 25;
     private static final int MOTION_MS = 180;
     private static final long PING_ALL_TIMEOUT_MS = 180_000;
+    private static final long PING_SINGLE_TIMEOUT_MS = 60_000;
     private static final ExecutorService io = Executors.newSingleThreadExecutor();
     private static final ExecutorService updateIo = Executors.newSingleThreadExecutor();
     private static final UpdateSchedule updateSchedule = new UpdateSchedule();
@@ -1385,7 +1386,7 @@ public final class MainActivity extends Activity {
         if (targets.isEmpty()) return;
         pingRun = new PingRun(cookie, targets, all, automatic, store.pingEndpoint());
         pingCompleted = 0;
-        if (all) main.postDelayed(pingDeadline, PING_ALL_TIMEOUT_MS);
+        main.postDelayed(pingDeadline, all ? PING_ALL_TIMEOUT_MS : PING_SINGLE_TIMEOUT_MS);
         for (var server : targets) pingResults.remove(server.fingerprint());
         if (all && !"servers".equals(page)) show("servers");
         else renderPingProgress();
