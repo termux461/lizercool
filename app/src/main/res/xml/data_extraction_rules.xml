@@ -2,8 +2,12 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="settings.xml" />
+        <exclude domain="file" path="routing_catalog.json" />
+        <exclude domain="file" path="routing_catalog.json.tmp" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="settings.xml" />
+        <exclude domain="file" path="routing_catalog.json" />
+        <exclude domain="file" path="routing_catalog.json.tmp" />
     </device-transfer>
 </data-extraction-rules>

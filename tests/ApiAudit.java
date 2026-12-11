@@ -2,6 +2,7 @@ package space.lizercool.vpn;
 
 import java.util.Map;
 import java.util.List;
+import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
@@ -13,6 +14,7 @@ import java.net.URL;
 import java.net.URLConnection;
 import java.net.URLStreamHandler;
 import java.net.UnknownHostException;
+import java.nio.file.Files;
 import java.security.GeneralSecurityException;
 import java.time.Instant;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -26,6 +28,7 @@ import org.json.JSONObject;
 
 public final class ApiAudit {
     public static void main(String[] args) throws Exception {
+        File filesDir = Files.createDirectory(new File(args[0], "settings-files").toPath()).toFile();
         for (String header : new String[]{"x-hwid-max-devices-reached", "x-hwid-limit", "x-hwid-not-supported"}) {
             expectDenied(200, Map.of(header, " TrUe "));
             expectDenied(302, Map.of(header, "true"));
@@ -37,9 +40,9 @@ public final class ApiAudit {
         checkAccountResponses();
         checkCatalogSchedule();
         checkSubscriptionOrigin();
-        checkProtectionCommitFailure();
-        checkUnavailableKeystore();
-        checkLocalPreferences();
+        checkProtectionCommitFailure(filesDir);
+        checkUnavailableKeystore(filesDir);
+        checkLocalPreferences(filesDir);
         checkSignInMessages();
         checkAccountRequestRouting();
         checkProbeCancellation();
@@ -51,19 +54,19 @@ public final class ApiAudit {
         System.out.println("Remnawave and session audit passed for leases, revocation, incomplete replies, Keystore and routing.");
     }
 
-    private static void checkUnavailableKeystore() {
+    private static void checkUnavailableKeystore(File filesDir) {
         // The host JVM has no AndroidKeyStore provider. Treat that as a temporary read failure.
         SharedPreferences prefs = proxy(SharedPreferences.class, (self, method, args) -> {
             if (method.getName().equals("getString")) return "fixture:fixture";
             throw new AssertionError("Temporary Keystore failure must not write preferences");
         });
-        SessionStore.Session session = new SessionStore(prefs).session();
+        SessionStore.Session session = new SessionStore(prefs, filesDir).session();
         if (!session.unavailable() || !session.cookie().isEmpty()) {
             throw new AssertionError("Temporary Keystore failure must retain the sealed session");
         }
     }
 
-    private static void checkLocalPreferences() throws Exception {
+    private static void checkLocalPreferences(File filesDir) throws Exception {
         var values = new java.util.HashMap<String, Object>();
         SharedPreferences.Editor editor = proxy(SharedPreferences.Editor.class, (self, method, args) -> {
             return switch (method.getName()) {
@@ -71,6 +74,7 @@ public final class ApiAudit {
                     values.put((String) args[0], args[1]);
                     yield self;
                 }
+                case "remove" -> { values.remove(args[0]); yield self; }
                 case "apply" -> null;
                 default -> throw new AssertionError("Unexpected favorites write");
             };
@@ -78,24 +82,25 @@ public final class ApiAudit {
         SharedPreferences prefs = proxy(SharedPreferences.class, (self, method, args) -> {
             return switch (method.getName()) {
                 case "getStringSet", "getBoolean", "getString", "getLong" -> values.getOrDefault(args[0], args[1]);
+                case "contains" -> values.containsKey(args[0]);
                 case "edit" -> editor;
                 default -> throw new AssertionError("Unexpected favorites read");
             };
         });
-        SessionStore store = new SessionStore(prefs);
+        SessionStore store = new SessionStore(prefs, filesDir);
         if (store.favorites().autoOnly() || !store.favorites().fingerprints().isEmpty()) {
             throw new AssertionError("Existing installs should have no favorites filter by default");
         }
         var restorable = new ServerFavorites(java.util.Set.of("fixture-server"), true);
         store.favorites(restorable);
-        if (!restorable.equals(new SessionStore(prefs).favorites()) || values.size() != 2) {
+        if (!restorable.equals(new SessionStore(prefs, filesDir).favorites()) || values.size() != 2) {
             throw new AssertionError("Persist favorite fingerprints and the auto-selection setting only");
         }
         if (store.pingEndpoint() != PingEndpoint.CLOUDFLARE) {
             throw new AssertionError("Existing installs should continue to probe Cloudflare by default");
         }
         store.pingEndpoint(PingEndpoint.GOOGLE);
-        if (new SessionStore(prefs).pingEndpoint() != PingEndpoint.GOOGLE) {
+        if (new SessionStore(prefs, filesDir).pingEndpoint() != PingEndpoint.GOOGLE) {
             throw new AssertionError("Restore the chosen endpoint after recreation");
         }
         values.put("pingEndpoint", "unexpected");
@@ -110,7 +115,7 @@ public final class ApiAudit {
         Instant end = Instant.parse("2031-01-01T01:00:00Z");
         values.put("subscriptionExpiresAt", end.toString());
         values.put("subscriptionRefreshedAt", 1_000_000L);
-        var restored = new SessionStore(prefs);
+        var restored = new SessionStore(prefs, filesDir);
         if (restored.autoRefreshSubscription() || !end.equals(restored.subscriptionDates().expiresAt())
                 || restored.subscriptionDates().refreshedAt() != 1_000_000L) {
             throw new AssertionError("Restore subscription settings and both dates");
@@ -125,8 +130,18 @@ public final class ApiAudit {
         remote.put("serviceDomains", additions).put("domains", new org.json.JSONArray().put("images.habrastorage.org").put("app.adjust.com"));
         long now = 100_000_000L;
         if (store.catalogDelay(now) != 0) throw new AssertionError("Initial catalog fetch is due immediately");
+        values.put("routing_catalog", remote.toString());
+        var unavailable = new SessionStore(prefs, new File(filesDir, "missing"));
+        if (unavailable.policy().catalog.revision() != 2 || !values.containsKey("routing_catalog")) {
+            throw new AssertionError("A failed migration must preserve the legacy catalog");
+        }
+        var file = new File(filesDir, "routing_catalog.json").toPath();
+        if (store.policy().catalog.revision() != 2 || !Files.readString(file).equals(remote.toString())
+                || values.containsKey("routing_catalog")) {
+            throw new AssertionError("Migrate existing catalog to an independent file");
+        }
         store.acceptCatalog(remote.toString(), now);
-        var cached = new SessionStore(prefs).policy();
+        var cached = new SessionStore(prefs, filesDir).policy();
         var revisedOnly = new JSONObject(remote.toString()).put("revision", 3);
         if (!cached.catalog.sameRoutes(RoutePolicy.Catalog.parse(revisedOnly))
                 || cached.catalog.equals(RoutePolicy.Catalog.parse(revisedOnly)))
@@ -241,7 +256,7 @@ public final class ApiAudit {
         }
     }
 
-    private static void checkProtectionCommitFailure() {
+    private static void checkProtectionCommitFailure(File filesDir) {
         final class Disk {
             boolean memory;
             boolean durable;
@@ -263,7 +278,7 @@ public final class ApiAudit {
             case "edit" -> editor;
             default -> throw new AssertionError(method);
         });
-        var store = new SessionStore(prefs);
+        var store = new SessionStore(prefs, filesDir);
         if (store.protectAfterRestart(true) || !disk.memory || disk.durable || store.protectAfterRestart()) {
             throw new AssertionError("A failed commit cannot confirm the restart marker");
         }

@@ -7,7 +7,12 @@ import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.time.Instant;
@@ -28,6 +33,9 @@ import org.json.JSONObject;
 final class SessionStore {
     private static final String ALIAS = "lizercool.session.v1";
     private static final String ROUTING_CATALOG_AUTH_REQUIRED = "routing_catalog_auth_required";
+    private static final String LEGACY_ROUTING_CATALOG = "routing_catalog";
+    private static final int MAX_CATALOG_BYTES = 64 * 1024;
+    private static final Object CATALOG_LOCK = new Object();
     private static final Object SESSION_LOCK = new Object();
     private static final Object PROTECTION_LOCK = new Object();
     private static final Object DEVICE_LOCK = new Object();
@@ -38,15 +46,19 @@ final class SessionStore {
     private record SessionCatalog(String session, SubscriptionCheck.Catalog catalog) {}
     private static volatile SessionCatalog latest;
     private final SharedPreferences prefs;
+    private final File catalogFile;
     record Session(String cookie, boolean unavailable) {}
     record SubscriptionDates(Instant expiresAt, long refreshedAt) {}
     private static final class MissingSessionKey extends GeneralSecurityException {}
 
     SessionStore(Context context) {
-        this(context.getSharedPreferences("settings", Context.MODE_PRIVATE));
+        this(context.getSharedPreferences("settings", Context.MODE_PRIVATE), context.getFilesDir());
     }
 
-    SessionStore(SharedPreferences prefs) { this.prefs = prefs; }
+    SessionStore(SharedPreferences prefs, File filesDir) {
+        this.prefs = prefs;
+        catalogFile = new File(filesDir, "routing_catalog.json");
+    }
 
     private SecretKey key(boolean create) throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
@@ -255,12 +267,50 @@ final class SessionStore {
     }
 
     private RoutePolicy.Catalog routingCatalog() {
-        String raw = prefs.getString("routing_catalog", "");
-        if (!raw.isEmpty()) {
-            try { return RoutePolicy.Catalog.parse(new JSONObject(raw)); }
-            catch (Exception invalid) { /* Recover using the bundled catalog. */ }
+        synchronized (CATALOG_LOCK) {
+            if (catalogFile.isFile() && catalogFile.length() <= MAX_CATALOG_BYTES) {
+                try {
+                    var saved = parseCatalog(new String(Files.readAllBytes(catalogFile.toPath()), StandardCharsets.UTF_8));
+                    if (prefs.contains(LEGACY_ROUTING_CATALOG)) prefs.edit().remove(LEGACY_ROUTING_CATALOG).apply();
+                    return saved;
+                } catch (IOException | org.json.JSONException invalid) {
+                    // The previous key may still exist if migration was interrupted.
+                }
+            }
+            String raw = prefs.getString(LEGACY_ROUTING_CATALOG, "");
+            if (!raw.isEmpty()) {
+                try {
+                    var legacy = parseCatalog(raw);
+                    try {
+                        writeCatalog(raw);
+                        prefs.edit().remove(LEGACY_ROUTING_CATALOG).apply();
+                    } catch (IOException unavailable) {
+                        // Keep using the previous catalog and retry migration on the next read.
+                    }
+                    return legacy;
+                } catch (org.json.JSONException invalid) { /* Recover using the bundled catalog. */ }
+            }
+            return RoutePolicy.Catalog.bundled();
         }
-        return RoutePolicy.Catalog.bundled();
+    }
+
+    private static RoutePolicy.Catalog parseCatalog(String raw) throws org.json.JSONException {
+        return RoutePolicy.Catalog.parse(new JSONObject(raw));
+    }
+
+    private void writeCatalog(String raw) throws IOException {
+        byte[] bytes = raw.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > MAX_CATALOG_BYTES) throw new IOException("Routing catalog exceeds size limit");
+        var temporary = new File(catalogFile.getParentFile(), catalogFile.getName() + ".tmp").toPath();
+        try {
+            try (var output = new FileOutputStream(temporary.toFile())) {
+                output.write(bytes);
+                output.getFD().sync();
+            }
+            Files.move(temporary, catalogFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(temporary);
+        }
     }
 
     static final long CATALOG_INTERVAL_MS = 6 * 60 * 60_000L;
@@ -285,7 +335,7 @@ final class SessionStore {
         }
     }
 
-    boolean acceptCatalogForSession(String cookie, String raw, long now) throws org.json.JSONException {
+    boolean acceptCatalogForSession(String cookie, String raw, long now) throws org.json.JSONException, IOException {
         synchronized (SESSION_LOCK) {
             // A response from an old, logged-out or revoked session is not a
             // successful refresh and must not trigger a restart of the tunnel.
@@ -295,14 +345,19 @@ final class SessionStore {
         }
     }
 
-    void acceptCatalog(String raw, long now) throws org.json.JSONException {
-        var incoming = RoutePolicy.Catalog.parse(new JSONObject(raw));
-        var previous = routingCatalog();
-        if (incoming.revision() < previous.revision() || (incoming.revision() == previous.revision()
-                && !incoming.equals(previous))) throw new org.json.JSONException("Stale or conflicting catalog");
-        var change = prefs.edit().putLong("routing_catalog_checked", now);
-        if (incoming.revision() > previous.revision()) change.putString("routing_catalog", raw);
-        change.apply();
+    void acceptCatalog(String raw, long now) throws org.json.JSONException, IOException {
+        var incoming = parseCatalog(raw);
+        synchronized (CATALOG_LOCK) {
+            var previous = routingCatalog();
+            if (incoming.revision() < previous.revision() || (incoming.revision() == previous.revision()
+                    && !incoming.equals(previous))) throw new org.json.JSONException("Stale or conflicting catalog");
+            var change = prefs.edit().putLong("routing_catalog_checked", now);
+            if (incoming.revision() > previous.revision()) {
+                writeCatalog(raw);
+                change.remove(LEGACY_ROUTING_CATALOG);
+            }
+            change.apply();
+        }
     }
 
     void policy(RoutePolicy value) {
