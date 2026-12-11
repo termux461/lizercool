@@ -3,6 +3,7 @@ package space.lizercool.vpn;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.BindException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -34,6 +35,21 @@ final class ProxyGet {
     static int loopbackPort() throws IOException {
         try (var reservation = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             return reservation.getLocalPort();
+        }
+    }
+
+    interface PortSource { int next() throws IOException; }
+    interface ProxyStarter { void start(int port) throws Exception; }
+
+    static int startLoopback(PortSource source, ProxyStarter starter) throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            int port = source.next();
+            try {
+                starter.start(port);
+                return port;
+            } catch (BindException busy) {
+                if (attempt == 3) throw busy;
+            }
         }
     }
 
@@ -86,6 +102,27 @@ final class ProxyGet {
         String credentials = Base64.getEncoder().encodeToString((username + ":" + password).getBytes(StandardCharsets.UTF_8));
         SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
         long started = System.nanoTime();
+        withProxySocket(proxyPort, cancellation, socket -> {
+            send(socket, "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority
+                + "\r\nProxy-Authorization: Basic " + credentials + "\r\n\r\n");
+            if (readResponse(socket) != 200) throw new IOException("Proxy CONNECT failed");
+            requestGet(socket, factory, target, port, host, cancellation);
+            cancellation.check();
+        });
+        return (int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+    }
+
+    static void requireProxyAuthentication(int proxyPort, String host, Cancellation cancellation) throws IOException {
+        String authority = host + ":443";
+        withProxySocket(proxyPort, cancellation, socket -> {
+            send(socket, "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n\r\n");
+            if (readResponse(socket) != 407) throw new IOException("Loopback proxy did not require authentication");
+        });
+    }
+
+    private interface ProxyExchange { void run(Socket socket) throws IOException; }
+
+    private static void withProxySocket(int proxyPort, Cancellation cancellation, ProxyExchange exchange) throws IOException {
         try (Socket socket = new Socket()) {
             int readBudget = cancellation.add(socket);
             var timedOut = new AtomicBoolean();
@@ -95,12 +132,7 @@ final class ProxyGet {
             }, readBudget, TimeUnit.MILLISECONDS);
             try {
                 socket.connect(new InetSocketAddress("127.0.0.1", proxyPort), readBudget);
-                send(socket, "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority
-                    + "\r\nProxy-Authorization: Basic " + credentials + "\r\n\r\n");
-                if (readResponse(socket) != 200) throw new IOException("Proxy CONNECT failed");
-                requestGet(socket, factory, target, port, host, cancellation);
-                cancellation.check();
-                return (int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+                exchange.run(socket);
             } catch (IOException failure) {
                 if (timedOut.get()) throw new SocketTimeoutException("Proxy GET timed out");
                 throw failure;

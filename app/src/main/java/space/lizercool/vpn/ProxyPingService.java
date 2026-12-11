@@ -158,18 +158,21 @@ public final class ProxyPingService extends VpnService {
                                       ProxyGet.Cancellation cancellation) throws Exception {
         URL target = new URL(endpoint.url());
         String password = UUID.randomUUID().toString();
-        int port = ProxyGet.loopbackPort();
+        int port;
         try {
             var outbounds = new ArrayList<JSONObject>(input.size());
             for (String source : input) outbounds.add(new JSONObject(source));
-            var configuration = Xray.proxyProbeConfig(outbounds, port, password, endpoint, network::getAllByName);
-            if (cancellation.cancelled()) return null;
-            Xray.start(configuration);
+            port = ProxyGet.startLoopback(ProxyGet::loopbackPort, candidate -> {
+                var configuration = Xray.proxyProbeConfig(outbounds, candidate, password, endpoint, network::getAllByName);
+                cancellation.check();
+                Xray.start(configuration);
+            });
         } catch (Exception invalid) {
             return null;
         }
 
         try {
+            ProxyGet.requireProxyAuthentication(port, endpoint.host, cancellation);
             var jobs = new ArrayList<Callable<Integer>>(input.size());
             for (int i = 0; i < input.size(); i++) {
                 String user = Xray.probeUser(i);

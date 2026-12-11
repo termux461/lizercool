@@ -938,7 +938,6 @@ public final class TunnelService extends VpnService {
             return;
         }
         try {
-            int port = ProxyGet.loopbackPort();
             String password = UUID.randomUUID().toString();
             socketTarget = new SocketTarget(this, path.network(), current.lease);
             // Registration appends to Xray's global list. Change the target rather than adding a callback at each reconnect.
@@ -947,35 +946,26 @@ public final class TunnelService extends VpnService {
                 protectorRegistered = true;
             }
             installBootstrapDns(PROTECTOR, path.dnsServers(), handoff.dnsOffset(path));
-            if (preflight) {
+            int port = ProxyGet.startLoopback(ProxyGet::loopbackPort, candidate -> {
+                // Xray duplicates the descriptor. Keep the master TUN FD in the service.
                 try (var borrowed = ParcelFileDescriptor.dup(tun.getFileDescriptor())) {
                     if (Build.VERSION.SDK_INT >= 30) {
                         int flags = Os.fcntlInt(borrowed.getFileDescriptor(), OsConstants.F_GETFL, 0);
                         Os.fcntlInt(borrowed.getFileDescriptor(), OsConstants.F_SETFL, flags | OsConstants.O_NONBLOCK);
                     }
-                    var config = Xray.guardConfig(current.policy, borrowed.getFd(), server, port, password);
+                    var config = preflight ? Xray.guardConfig(current.policy, borrowed.getFd(), server, candidate, password)
+                        : Xray.config(server, current.policy, borrowed.getFd(), candidate, password);
                     coreRunning = true;
                     Xray.start(config);
                 }
-            } else {
-                // Xray duplicates a valid descriptor. Keep the service's master TUN FD out of the native call.
-                try (var borrowed = ParcelFileDescriptor.dup(tun.getFileDescriptor())) {
-                    if (Build.VERSION.SDK_INT >= 30) {
-                        int flags = Os.fcntlInt(borrowed.getFileDescriptor(), OsConstants.F_GETFL, 0);
-                        Os.fcntlInt(borrowed.getFileDescriptor(), OsConstants.F_SETFL, flags | OsConstants.O_NONBLOCK);
-                    }
-                    var config = Xray.config(server, current.policy, borrowed.getFd(), port, password);
-                    coreRunning = true;
-                    Xray.start(config);
-                }
-            }
+            });
             if (!current.lease.validAt(SystemClock.elapsedRealtime())) {
                 pauseForRenewal();
                 return;
             }
             health = new Health(path, port, password, new ProxyGet.Cancellation(), preflight ? server : null);
             publishConnecting(preflight ? "Проверяем ответ сервера через VPN" : "Проверяем туннель и DNS");
-            checkHealth(health);
+            checkHealth(health, true);
         } catch (Exception | LinkageError failure) {
             // Core errors can contain subscription credentials. UI exposes a state only.
             retryCore(path, "Xray не запустился · повторяем подключение");
@@ -983,12 +973,28 @@ public final class TunnelService extends VpnService {
     }
 
     private void checkHealth(Health probe) {
+        checkHealth(probe, false);
+    }
+
+    private void checkHealth(Health probe, boolean verifyProxy) {
         if (current == null || health != probe) return;
         if (!current.lease.validAt(SystemClock.elapsedRealtime())) {
             pauseForRenewal();
             return;
         }
         healthIo.execute(() -> {
+            if (verifyProxy) {
+                try {
+                    ProxyGet.requireProxyAuthentication(probe.port, PingEndpoint.CLOUDFLARE.host, probe.cancellation);
+                } catch (IOException unavailable) {
+                    execute(() -> {
+                        if (!disposed && health == probe && current != null && !stopQueued) {
+                            retryCore(probe.path, "Xray не подтвердил доступ к прокси · повторяем подключение");
+                        }
+                    });
+                    return;
+                }
+            }
             boolean ready = probeEndpoints(probe);
             boolean dnsReady = !ready || probe.preflightServer != null || tunnelDnsResponds(probe);
             execute(() -> finishHealth(probe, ready, dnsReady));

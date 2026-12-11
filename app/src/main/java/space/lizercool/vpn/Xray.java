@@ -6,6 +6,7 @@ import org.json.JSONObject;
 import org.json.JSONTokener;
 
 import java.io.IOException;
+import java.net.BindException;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
@@ -71,7 +72,14 @@ final class Xray {
     private static Object invoke(String method, JSONObject payload) throws JSONException, IOException {
         JSONObject request = new JSONObject().put("apiVersion", 3).put("method", method).put("payload", payload);
         JSONObject reply = new JSONObject(LibXray.invoke(request.toString()));
-        if (!reply.optBoolean("success")) throw new IOException("Xray не смог обработать операцию.");
+        if (!reply.optBoolean("success")) {
+            // libXray exposes a textual Go error. Only the local listener failure
+            // is retryable and the native error must never leave this method.
+            if ("runXray".equals(method) && reply.optString("error").contains(" > listen tcp 127.0.0.1:")) {
+                throw new BindException("Xray не смог занять порт прокси.");
+            }
+            throw new IOException("Xray не смог обработать операцию.");
+        }
         return reply.opt("data");
     }
 
