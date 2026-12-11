@@ -34,6 +34,7 @@ tasks.configureEach { if (name == 'preBuild') dependsOn(verifyXray, prepareThird
 android {
     namespace 'space.lizercool.vpn'
     compileSdk 35
+    buildToolsVersion '35.0.0'
 
     defaultConfig {
         applicationId 'space.lizercool.vpn'
