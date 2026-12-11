@@ -102,8 +102,6 @@ public final class TunnelService extends VpnService {
     private static final String PROTECTION_NOT_SAVED = "Не удалось сохранить состояние Kill Switch";
     private static final Network[] NO_UPSTREAM = new Network[0];
     private static final long HEALTH_INTERVAL_MS = 60_000;
-    private static final long SUBSCRIPTION_INTERVAL_MS = 30_000;
-    private static final long SUBSCRIPTION_RETRY_MS = 5_000;
     private static final long ROUTE_CONFIRM_TIMEOUT_MS = 3_000;
     private static final String NODE_UNAVAILABLE = "Сервер не ответил на проверку через VPN";
     private static final String OFFLINE = "Нет доступной сети · ждём восстановления связи";
@@ -231,6 +229,7 @@ public final class TunnelService extends VpnService {
     private long peerDnsGeneration;
     private ScheduledFuture<?> healthTimer;
     private ScheduledFuture<?> subscriptionTimer;
+    private final SubscriptionSchedule subscriptionSchedule = new SubscriptionSchedule();
     private boolean subscriptionChecking;
     private LizercoolApi api;
     private boolean authorized;
@@ -492,6 +491,10 @@ public final class TunnelService extends VpnService {
             return;
         }
         boolean routingChanged = confirmed != null && !lastProvider.equals(server.routing());
+        if (serviceCheck) {
+            if (confirmed != null) subscriptionSchedule.succeeded(now, confirmed.deadline(), Math.random());
+            else subscriptionSchedule.failed(now, Math.random());
+        }
         if (confirmed == null && current.lease != null && !current.lease.validAt(now)) {
             pauseForRenewal();
             return;
@@ -518,9 +521,7 @@ public final class TunnelService extends VpnService {
             if (current == null) return;
         }
         if (!serviceCheck) return;
-        cancel(subscriptionTimer);
-        subscriptionTimer = schedule(this::reconcileSubscription,
-            confirmed != null ? SUBSCRIPTION_INTERVAL_MS : SUBSCRIPTION_RETRY_MS);
+        scheduleSubscriptionCheck(now);
         if (!authorized) {
             if (confirmed == null) {
                 String reason = result.notice().isEmpty() ? "Не удалось подтвердить подписку" : result.notice();
@@ -694,6 +695,11 @@ public final class TunnelService extends VpnService {
         reconcile();
     }
 
+    private void scheduleSubscriptionCheck(long now) {
+        cancel(subscriptionTimer);
+        subscriptionTimer = schedule(this::reconcileSubscription, subscriptionSchedule.delay(now));
+    }
+
     private void reconcile() {
         cancel(retry);
         retry = null;
@@ -730,9 +736,16 @@ public final class TunnelService extends VpnService {
         if (candidates.isEmpty()) {
             cancel(subscriptionTimer);
             subscriptionTimer = null;
-        } else if (subscriptionTimer == null && !subscriptionChecking) {
-            if (!authorized) publishConnecting("Проверяем подписку и выбранный сервер");
-            verifySubscription();
+        } else if (!subscriptionChecking) {
+            long now = SystemClock.elapsedRealtime();
+            if (subscriptionSchedule.delay(now) == 0) {
+                cancel(subscriptionTimer);
+                subscriptionTimer = null;
+                if (!authorized) publishConnecting("Проверяем подписку и выбранный сервер");
+                verifySubscription();
+            } else if (subscriptionTimer == null) {
+                scheduleSubscriptionCheck(now);
+            }
         }
         var previouslyRunning = handoff.running();
         var decision = handoff.decide(candidates, SystemClock.elapsedRealtime());
@@ -1324,6 +1337,7 @@ public final class TunnelService extends VpnService {
         cancel(subscriptionTimer);
         subscriptionTimer = null;
         subscriptionChecking = false;
+        subscriptionSchedule.reset();
         networkChange = retry = null;
         releaseCellular();
         handoff.stop();
