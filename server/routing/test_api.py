@@ -9,9 +9,43 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from server.routing.api import create_router
+from server.routing.update import validate_catalog
 
 
 class RoutingAuthorizationTest(unittest.TestCase):
+    def test_validation_cached_until_file_changes(self):
+        app = FastAPI()
+        app.include_router(create_router(lambda: None))
+        route = "/api/routing/v1/catalog"
+        seed = json.loads(Path(__file__).with_name("seed.json").read_text())
+        with TemporaryDirectory() as directory, TestClient(app) as client:
+            path = Path(directory) / "catalog.json"
+            path.write_text(json.dumps(seed))
+            with (patch.dict(os.environ, LIZERCOOL_ROUTING_CATALOG=str(path)),
+                  patch("server.routing.api.validate_catalog", wraps=validate_catalog) as validate):
+                self.assertEqual(client.get(route).json(), seed)
+                self.assertEqual(client.get(route).json(), seed)
+                self.assertEqual(validate.call_count, 1)
+
+                seed["revision"] += 1
+                replacement = path.with_suffix(".tmp")
+                replacement.write_text(json.dumps(seed))
+                old = path.stat()
+                self.assertEqual(replacement.stat().st_size, old.st_size)
+                os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+                replacement.replace(path)
+                self.assertEqual(client.get(route).json(), seed)
+                self.assertEqual(validate.call_count, 2)
+
+                path.write_text("invalid")
+                self.assertEqual(client.get(route).status_code, 503)
+                self.assertEqual(client.get(route).status_code, 503)
+                self.assertEqual(validate.call_count, 2)
+                path.write_text(json.dumps({**seed, "schema": 2}))
+                self.assertEqual(client.get(route).status_code, 503)
+                self.assertEqual(client.get(route).status_code, 503)
+                self.assertEqual(validate.call_count, 3)
+
     def test_session_checked_on_every_request(self):
         sessions = {"fixture"}
 
