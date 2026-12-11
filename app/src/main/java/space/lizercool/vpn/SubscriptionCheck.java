@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import javax.net.ssl.SSLException;
@@ -119,37 +120,80 @@ final class SubscriptionCheck {
 
     private record Observer(boolean forceCatalog, Consumer<Result> callback) {}
     private record Lookup(String session, String retainFingerprint) {}
-    private static final Map<Lookup, List<Observer>> pending = new HashMap<>();
-    private static final ExecutorService io = Executors.newSingleThreadExecutor();
+    private static final Map<Lookup, Check> pending = new HashMap<>();
+    private static final ExecutorService uiIo = Executors.newSingleThreadExecutor();
+    private static final ExecutorService tunnelIo = Executors.newSingleThreadExecutor();
+    private static long lastStarted;
 
-    static synchronized void request(LizercoolApi api, SessionStore store, String session, String retainFingerprint,
-                                     boolean forceCatalog, Consumer<Result> completed) {
+    static void request(LizercoolApi api, SessionStore store, String session, String retainFingerprint,
+                        boolean forceCatalog, Consumer<Result> completed) {
+        enqueue(api, store, session, retainFingerprint, new Observer(forceCatalog, completed), false);
+    }
+
+    static void requestForTunnel(LizercoolApi api, SessionStore store, String session, String retainFingerprint,
+                                 Consumer<Result> completed) {
+        enqueue(api, store, session, retainFingerprint, new Observer(false, completed), true);
+    }
+
+    private static synchronized void enqueue(LizercoolApi api, SessionStore store, String session, String retainFingerprint,
+                                             Observer observer, boolean tunnel) {
         var lookup = new Lookup(session, retainFingerprint);
-        List<Observer> observers = pending.get(lookup);
-        if (observers != null) {
-            observers.add(new Observer(forceCatalog, completed));
+        var check = pending.get(lookup);
+        if (check != null) {
+            if (tunnel) {
+                check.observers.add(0, observer);
+                if (!check.started && !check.onTunnelQueue) {
+                    check.onTunnelQueue = true;
+                    tunnelIo.execute(check);
+                }
+            } else check.observers.add(observer);
             return;
         }
-        var callbacks = new ArrayList<Observer>();
-        callbacks.add(new Observer(forceCatalog, completed));
-        pending.put(lookup, callbacks);
-        io.execute(() -> {
-            Result result = fetch(api, session, retainFingerprint);
-            List<Observer> listeners;
-            synchronized (SubscriptionCheck.class) { listeners = pending.remove(lookup); }
+        check = new Check(api, store, lookup);
+        check.observers.add(observer);
+        check.onTunnelQueue = tunnel;
+        pending.put(lookup, check);
+        (tunnel ? tunnelIo : uiIo).execute(check);
+    }
+
+    private static final class Check implements Runnable {
+        final LizercoolApi api;
+        final SessionStore store;
+        final Lookup lookup;
+        final List<Observer> observers = new ArrayList<>();
+        boolean started;
+        boolean onTunnelQueue;
+
+        Check(LizercoolApi api, SessionStore store, Lookup lookup) {
+            this.api = api;
+            this.store = store;
+            this.lookup = lookup;
+        }
+
+        @Override public void run() {
+            long order;
+            synchronized (SubscriptionCheck.class) {
+                // The original UI task and its promoted copy share one lookup.
+                if (started) return;
+                started = true;
+                order = ++lastStarted;
+            }
+            String session = lookup.session;
+            Result result = fetch(api, session, lookup.retainFingerprint);
+            synchronized (SubscriptionCheck.class) { pending.remove(lookup); }
             try {
                 if (result.sessionExpired) store.recognizeRevokedSession(session);
-                else store.recordSubscription(session, result, retainFingerprint, listeners.stream().anyMatch(Observer::forceCatalog),
-                    SystemClock.elapsedRealtime());
+                else store.recordSubscription(session, result, lookup.retainFingerprint, observers.stream().anyMatch(Observer::forceCatalog),
+                    SystemClock.elapsedRealtime(), order);
             } catch (RuntimeException storageFailure) {
                 VpnLog.add(VpnLog.Event.WORKER_FAILED);
             }
             // Delivery of the authorization result is mandatory even when
             // persisting the UI cache fails.
             try {
-                for (var observer : listeners) {
+                for (var observer : observers) {
                     try { observer.callback.accept(result); }
-                    catch (RuntimeException failure) {
+                    catch (RuntimeException | LinkageError failure) {
                         // A destroyed UI or a failed observer must not prevent
                         // the VPN service from receiving the authorization result.
                         VpnLog.add(VpnLog.Event.WORKER_FAILED);
@@ -161,18 +205,16 @@ final class SubscriptionCheck {
                     catch (RuntimeException storageFailure) { VpnLog.add(VpnLog.Event.WORKER_FAILED); }
                 }
             }
-        });
+        }
     }
 
-    // Only the serial lookup executor accesses this one-entry, process-local cache.
     private record VerifiedList(String session, String source, String fingerprint, String target, String etag,
                                 List<Xray.Server> servers) {}
-    private static VerifiedList lastList;
+    private static final AtomicReference<VerifiedList> lastList = new AtomicReference<>();
 
     private static Result fetch(LizercoolApi api, String session, String retainFingerprint) {
         try {
-            VerifiedList cached = lastList;
-            lastList = null;
+            VerifiedList cached = lastList.getAndSet(null);
             var account = api.me(session);
             if (!account.active()) return new Result(account, account.revoked() ? Collections.emptyList() : null,
                 false, account.revoked() ? "" : "Сайт не подтвердил статус подписки.");
@@ -181,8 +223,8 @@ final class SubscriptionCheck {
                     && cached.source.equals(account.subscriptionUrl()) && cached.fingerprint.equals(retainFingerprint);
                 var response = api.subscription(account, matches ? cached.target : "", matches ? cached.etag : "");
                 var servers = response.body() == null ? cached.servers : Xray.parseServers(response.body(), retainFingerprint);
-                if (!response.etag().isEmpty()) lastList = new VerifiedList(session, account.subscriptionUrl(),
-                    retainFingerprint, response.target(), response.etag(), servers);
+                if (!response.etag().isEmpty()) lastList.set(new VerifiedList(session, account.subscriptionUrl(),
+                    retainFingerprint, response.target(), response.etag(), servers));
                 return new Result(account, servers, false, "");
             } catch (Exception | LinkageError failure) {
                 boolean revoked = failure instanceof LizercoolApi.SubscriptionDenied ||

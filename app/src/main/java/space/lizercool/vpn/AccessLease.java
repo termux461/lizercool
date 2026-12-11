@@ -17,4 +17,16 @@ record AccessLease(long startedAt, long deadline) {
     }
 
     boolean validAt(long now) { return now >= startedAt && now < deadline; }
+
+    static AccessLease latestLimit(AccessLease previous, AccessLease report) {
+        if (report == null) return previous;
+        if (previous == null || report.startedAt > previous.startedAt
+                || (report.startedAt == previous.startedAt && report.deadline < previous.deadline)) return report;
+        return previous;
+    }
+
+    AccessLease cappedBy(AccessLease limit, long now) {
+        AccessLease shorter = deadline > limit.deadline ? limit : this;
+        return shorter.validAt(now) ? shorter : null;
+    }
 }

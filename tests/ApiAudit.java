@@ -38,6 +38,7 @@ public final class ApiAudit {
             LizercoolApi.checkSubscriptionAccess(status, Map.of("x-hwid-limit", "false")::get);
         }
         checkAccountResponses();
+        checkConcurrentAccessLimits();
         checkCatalogSchedule();
         checkSubscriptionOrigin();
         checkProtectionCommitFailure(filesDir);
@@ -52,6 +53,20 @@ public final class ApiAudit {
         if (LizercoolApi.validSessionCookie("session=fixture.v1; other=fixture"))
             throw new AssertionError("Unexpected cookie syntax");
         System.out.println("Remnawave and session audit passed for leases, revocation, incomplete replies, Keystore and routing.");
+    }
+
+    private static void checkConcurrentAccessLimits() {
+        var olderConfirmation = new AccessLease(100, 120_100);
+        var newerLimit = new AccessLease(200, 30_200);
+        var constraint = AccessLease.latestLimit(newerLimit, olderConfirmation);
+        if (!newerLimit.equals(olderConfirmation.cappedBy(constraint, 250))
+                || olderConfirmation.cappedBy(constraint, 30_200) != null) {
+            throw new AssertionError("A late confirmation cannot extend or reopen a shorter confirmed deadline");
+        }
+        var renewed = new AccessLease(31_000, 151_000);
+        if (!renewed.equals(renewed.cappedBy(AccessLease.latestLimit(constraint, renewed), 32_000))) {
+            throw new AssertionError("A fresh confirmation after expiry can renew access");
+        }
     }
 
     private static void checkUnavailableKeystore(File filesDir) {

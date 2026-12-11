@@ -232,6 +232,7 @@ public final class TunnelService extends VpnService {
     private ScheduledFuture<?> subscriptionTimer;
     private final SubscriptionSchedule subscriptionSchedule = new SubscriptionSchedule();
     private boolean subscriptionChecking;
+    private AccessLease latestAccountLimit;
     private LizercoolApi api;
     private boolean authorized;
     private long connectionGeneration;
@@ -448,7 +449,7 @@ public final class TunnelService extends VpnService {
         String session = current.session;
         String fingerprint = current.fingerprint;
         subscriptionChecking = true;
-        SubscriptionCheck.request(api, store, session, fingerprint, false, result -> {
+        SubscriptionCheck.requestForTunnel(api, store, session, fingerprint, result -> {
             execute(() -> {
                 if (disposed || connectionGeneration != generation || current == null || stopQueued) return;
                 subscriptionChecking = false;
@@ -469,7 +470,13 @@ public final class TunnelService extends VpnService {
             accessLost(revoked);
             return;
         }
+        if (!store.currentCatalogSession(session)) {
+            accessLost("Сессия истекла");
+            return;
+        }
         long now = SystemClock.elapsedRealtime();
+        AccessLease accountLimit = result.account() == null ? null : result.account().lease();
+        latestAccountLimit = AccessLease.latestLimit(latestAccountLimit, accountLimit);
         Xray.Server server = current.server;
         if (serviceCheck && server == null) {
             if (result.servers() != null && result.servers().isEmpty()) {
@@ -492,6 +499,8 @@ public final class TunnelService extends VpnService {
             else accessLost(reason);
             return;
         }
+        // A late service reply cannot extend a newer deadline received from the UI.
+        if (confirmed != null) confirmed = confirmed.cappedBy(latestAccountLimit, now);
         boolean routingChanged = confirmed != null && !lastProvider.equals(server.routing());
         if (serviceCheck) {
             if (confirmed != null) subscriptionSchedule.succeeded(now, confirmed.deadline(), Math.random());
@@ -501,7 +510,6 @@ public final class TunnelService extends VpnService {
             pauseForRenewal();
             return;
         }
-        AccessLease accountLimit = result.account() == null ? null : result.account().lease();
         AccessLease next = confirmed;
         if (next == null && current.lease != null && accountLimit != null
                 && accountLimit.deadline() < current.lease.deadline()) next = accountLimit;
@@ -1345,6 +1353,7 @@ public final class TunnelService extends VpnService {
         cancel(subscriptionTimer);
         subscriptionTimer = null;
         subscriptionChecking = false;
+        latestAccountLimit = null;
         subscriptionSchedule.reset();
         networkChange = retry = null;
         releaseCellular();

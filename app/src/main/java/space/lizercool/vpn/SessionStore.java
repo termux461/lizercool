@@ -43,7 +43,7 @@ final class SessionStore {
     private static boolean protectionWriteFailed;
     private static boolean previousProtection;
     private static boolean deviceWriteFailed;
-    private record SessionCatalog(String session, SubscriptionCheck.Catalog catalog) {}
+    private record SessionCatalog(String session, SubscriptionCheck.Catalog catalog, long order) {}
     private static volatile SessionCatalog latest;
     private final SharedPreferences prefs;
     private final File catalogFile;
@@ -98,7 +98,7 @@ final class SessionStore {
                 .putString("subscriptionExpiresAt", expiry).putLong("subscriptionRefreshedAt", refreshedAt).putBoolean(ROUTING_CATALOG_AUTH_REQUIRED, catalogAuthRequired).apply();
             throw new GeneralSecurityException("Unable to persist session");
         }
-        latest = new SessionCatalog(cookie, SubscriptionCheck.Catalog.EMPTY);
+        latest = new SessionCatalog(cookie, SubscriptionCheck.Catalog.EMPTY, 0);
     }
 
     Session session() {
@@ -116,7 +116,7 @@ final class SessionStore {
             String cookie = new String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), StandardCharsets.UTF_8);
             if (!LizercoolApi.validSessionCookie(cookie)) throw new IllegalArgumentException("Invalid stored session");
             if (revokedSessions.contains(cookie)) return new Session("", false);
-            if (latest == null || !latest.session.equals(cookie)) latest = new SessionCatalog(cookie, SubscriptionCheck.Catalog.EMPTY);
+            if (latest == null || !latest.session.equals(cookie)) latest = new SessionCatalog(cookie, SubscriptionCheck.Catalog.EMPTY, 0);
             return new Session(cookie, false);
         } catch (MissingSessionKey | KeyPermanentlyInvalidatedException | AEADBadTagException | IllegalArgumentException damaged) {
             latest = null;
@@ -176,11 +176,19 @@ final class SessionStore {
     }
 
     void recordSubscription(String session, SubscriptionCheck.Result result, String retained, boolean force, long elapsed) {
+        recordSubscription(session, result, retained, force, elapsed, 0);
+    }
+
+    void recordSubscription(String session, SubscriptionCheck.Result result, String retained, boolean force, long elapsed, long order) {
         synchronized (SESSION_LOCK) {
             if (latest == null || !latest.session.equals(session)) return;
+            boolean denied = result.account() != null && result.account().revoked()
+                || result.servers() != null && result.servers().isEmpty();
+            if (order < latest.order && !denied) return;
             var previous = latest.catalog;
             boolean refresh = previous.shouldRefresh(force, autoRefreshSubscription(), elapsed);
-            latest = new SessionCatalog(session, previous.after(result, retained, refresh, elapsed));
+            long latestOrder = result.hasConfirmedAccount(elapsed) || denied ? Math.max(order, latest.order) : latest.order;
+            latest = new SessionCatalog(session, previous.after(result, retained, refresh, elapsed), latestOrder);
             var account = result.account();
             if (account == null || (!account.revoked() && !account.activeAt(elapsed))) return;
             Instant expiry = account.expiresAt();
