@@ -56,6 +56,7 @@ public final class TunnelService extends VpnService {
         void changed(State state);
         default void subscriptionChanged(String session) {}
     }
+    private record Selection(Xray.Server server, String fingerprint, String session) {}
     private record Request(Xray.Server server, String fingerprint, RoutePolicy policy, AccessLease lease, String session) {}
     private static final String CONNECT = "space.lizercool.CONNECT";
     private static final String CONNECT_SAVED = "space.lizercool.CONNECT_SAVED";
@@ -88,7 +89,7 @@ public final class TunnelService extends VpnService {
             return socketTarget == target && target.valid();
         } catch (IOException | RuntimeException invalid) { return false; }
     };
-    private static final AtomicReference<Request> requested = new AtomicReference<>();
+    private static final AtomicReference<Selection> requested = new AtomicReference<>();
     private static volatile boolean connectQueued;
     private static volatile boolean stopQueued;
     private static volatile TunnelService runningService;
@@ -114,15 +115,15 @@ public final class TunnelService extends VpnService {
     }
     private static final byte[] VPN6_BYTES = {(byte) 0xfd, 0x77, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
 
-    static boolean connect(Context context, Xray.Server server, RoutePolicy policy, String session) {
-        return sendConnect(context, CONNECT, new Request(server, server.fingerprint(), policy, null, session));
+    static boolean connect(Context context, Xray.Server server, String session) {
+        return sendConnect(context, CONNECT, new Selection(server, server.fingerprint(), session));
     }
 
     static boolean connectSaved(Context context) {
         return sendConnect(context, CONNECT_SAVED, null);
     }
 
-    private static boolean sendConnect(Context context, String action, Request request) {
+    private static boolean sendConnect(Context context, String action, Selection request) {
         if (connectQueued || stopQueued) return false;
         connectQueued = true;
         requested.set(request);
@@ -322,7 +323,7 @@ public final class TunnelService extends VpnService {
         if (Build.VERSION.SDK_INT < 29 && SERVICE_INTERFACE.equals(action)) legacyAlwaysOn = true;
         boolean restore = action == null || SERVICE_INTERFACE.equals(action);
         boolean connecting = CONNECT.equals(action) || CONNECT_SAVED.equals(action);
-        Request next = null;
+        Selection next = null;
         if (connecting || restore || CHECK_EXPIRY.equals(action)) {
             State last = state;
             boolean starting = last == State.OFF || last == State.FAILED && current == null;
@@ -330,7 +331,7 @@ public final class TunnelService extends VpnService {
             getSystemService(NotificationManager.class).cancel(FAILURE_NOTIFICATION_ID);
             if (CONNECT.equals(action)) next = requested.getAndSet(null);
         }
-        Request connect = next;
+        Selection connect = next;
         Uri alarm = intent == null ? null : intent.getData();
         execute(() -> {
             try {
@@ -344,7 +345,7 @@ public final class TunnelService extends VpnService {
         return START_STICKY;
     }
 
-    private void handleCommand(String action, boolean restore, Request connect, Uri alarm, int startId) {
+    private void handleCommand(String action, boolean restore, Selection connect, Uri alarm, int startId) {
         if (disposed) return;
         boolean firstCommand = processedStartId == 0;
         processedStartId = startId;
@@ -370,12 +371,13 @@ public final class TunnelService extends VpnService {
                     else end(State.FAILED, true, reason);
                     return;
                 }
-                connect = new Request(null, store.selectedServer(), store.policy(), null, saved.cookie());
+                connect = new Selection(null, store.selectedServer(), saved.cookie());
             } else if (connect == null || saved.unavailable() || !connect.session.equals(saved.cookie())) {
                 if (current == null && state != State.BLOCKED && state != State.PROTECTING) restoreProtection();
                 return;
             }
-            boolean guarded = connect.policy.killSwitch || systemAlwaysOn();
+            RoutePolicy policy = store.policy();
+            boolean guarded = policy.killSwitch || systemAlwaysOn();
             if (!rememberProtection(guarded)) {
                 protectionSaveFailed("Подключение отменено");
                 return;
@@ -387,7 +389,7 @@ public final class TunnelService extends VpnService {
             // The UI cache is not an authorization. Import direct exceptions
             // only after a fresh verification of the selected subscription.
             lastProvider = RoutePolicy.ProviderRouting.EMPTY;
-            current = new Request(connect.server, connect.fingerprint, connect.policy.withProvider(lastProvider), connect.lease, connect.session);
+            current = new Request(connect.server, connect.fingerprint, policy.withProvider(lastProvider), null, connect.session);
             reconnecting = replacing;
             activeServer = connect.server;
             publishConnecting("Проверяем подписку и выбранный сервер");

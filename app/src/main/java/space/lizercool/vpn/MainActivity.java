@@ -164,7 +164,6 @@ public final class MainActivity extends Activity {
         api = new LizercoolApi(store::deviceId, getSystemService(ConnectivityManager.class), versionName(),
             () -> TunnelService.requiresPhysicalNetwork() || store.protectAfterRestart());
         ping = new ProxyPingClient(this);
-        policy = store.policy();
         favorites = store.favorites();
         if (state != null) {
             page = HomeControls.restorePage(state.getString("page", "home"));
@@ -179,9 +178,11 @@ public final class MainActivity extends Activity {
         busy = true;
         render();
         io.execute(() -> {
+            RoutePolicy loadedPolicy = store.policy();
             SessionStore.Session saved = store.session();
             runOnUiThread(() -> {
                 if (isDestroyed()) return;
+                policy = loadedPolicy;
                 storageUnavailable = saved.unavailable();
                 cookie = saved.cookie();
                 if (!cookie.isEmpty()) RoutingCatalogJob.ensureScheduled(this);
@@ -543,6 +544,10 @@ public final class MainActivity extends Activity {
             add(body, card("Защита VPN", protection, pale), 12);
             add(body, button(disconnectLabel(), card, accent, this::disconnect), 8);
         }
+        if (policy == null) {
+            add(body, text("Загружаем настройки маршрутизации…", 14, muted, false), 12);
+            return;
+        }
         if (storageUnavailable) {
             add(body, card("Хранилище ключей временно недоступно", "", pale), 12);
             Button retry = button("Повторить", primary, Color.WHITE, this::loadSession);
@@ -836,7 +841,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean canChooseServer() {
-        return !busy && !awaitingVpnPermission && !TunnelService.connectQueued() && !TunnelService.stopQueued()
+        return policy != null && !busy && !awaitingVpnPermission && !TunnelService.connectQueued() && !TunnelService.stopQueued()
             && TunnelService.state != TunnelService.State.STOPPING
             && (!TunnelService.hasConnectionRequest() || TunnelService.activeServer != null);
     }
@@ -1793,7 +1798,7 @@ public final class MainActivity extends Activity {
     }
 
     private void connect() {
-        if (busy || awaitingVpnPermission || TunnelService.connectQueued() || TunnelService.stopQueued()
+        if (policy == null || busy || awaitingVpnPermission || TunnelService.connectQueued() || TunnelService.stopQueued()
                 || TunnelService.hasConnectionRequest()) return;
         if (servers.isEmpty() || account == null || account.lease() == null) {
             page = "servers";
@@ -1860,7 +1865,7 @@ public final class MainActivity extends Activity {
     }
 
     private void finishVpnPermission() {
-        if (!resumed || busy || !connectAfterPermission || subscriptionRefresh == SubscriptionRefresh.INITIAL) return;
+        if (!resumed || policy == null || busy || !connectAfterPermission || subscriptionRefresh == SubscriptionRefresh.INITIAL) return;
         connectAfterPermission = false;
         awaitingVpnPermission = false;
         if (!cookie.isEmpty()) connect();
@@ -1873,8 +1878,9 @@ public final class MainActivity extends Activity {
     }
 
     private boolean requestTunnel(Xray.Server server) {
+        if (policy == null) return false;
         try {
-            return TunnelService.connect(this, server, store.policy(), cookie);
+            return TunnelService.connect(this, server, cookie);
         } catch (IllegalStateException | SecurityException unavailable) {
             message = "Android не запустил VPN. Повторите попытку.";
             render();
