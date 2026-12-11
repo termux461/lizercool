@@ -126,7 +126,9 @@ final class Xray {
                 boolean full = servers.size() == MAX_SERVERS;
                 Server server = readOutbound(outbound, remarks, servers.size() + 1);
                 if (server == null) {
-                    if (incompleteVless(outbound)) incomplete = true;
+                    if ("hysteria".equalsIgnoreCase(jsonString(outbound, "protocol")) || incompleteVless(outbound)) {
+                        incomplete = true;
+                    }
                     continue;
                 }
                 server = new Server(server.name(), server.transport(), server.outbound(), server.fingerprint(),
@@ -163,18 +165,24 @@ final class Xray {
     }
 
     private static Server readOutbound(JSONObject outbound, String remarks, int number) throws JSONException {
-        if (!"vless".equalsIgnoreCase(outbound.optString("protocol"))) return null;
+        String protocol = jsonString(outbound, "protocol").toLowerCase(Locale.ROOT);
+        if (!protocol.equals("vless") && !protocol.equals("hysteria")) return null;
         JSONObject stream = outbound.optJSONObject("streamSettings");
         JSONObject settings = outbound.optJSONObject("settings");
-        if (stream == null || settings == null || !"reality".equalsIgnoreCase(stream.optString("security"))
-                || !validReality(stream.optJSONObject("realitySettings")) || !hasEndpoint(settings)) return null;
-        String method = transportMethod(stream);
-        if (!Arrays.asList("grpc", "xhttp", "splithttp", "raw", "tcp").contains(method)
+        if (stream == null || settings == null
                 || outbound.optJSONObject("proxySettings") != null || !outbound.optString("sendThrough", "").isEmpty()
                 || settings.optJSONObject("reverse") != null || hasUnsupportedOptions(stream)) return null;
-        if (isXhttp(method) && !validDownloadStream(stream)) return null;
+        String method = transportMethod(stream);
+        if (protocol.equals("hysteria")) {
+            if (!method.equals("hysteria") || !validHysteria(settings, stream)) return null;
+        } else {
+            if (!"reality".equalsIgnoreCase(stream.optString("security"))
+                    || !validReality(stream.optJSONObject("realitySettings")) || !hasEndpoint(settings)
+                    || !Arrays.asList("grpc", "xhttp", "splithttp", "raw", "tcp").contains(method)
+                    || (isXhttp(method) && !validDownloadStream(stream))) return null;
+        }
 
-        JSONObject local = new JSONObject().put("tag", "vpn").put("protocol", "vless")
+        JSONObject local = new JSONObject().put("tag", "vpn").put("protocol", protocol)
             .put("settings", settings).put("streamSettings", stream);
         for (String field : new String[]{"mux", "targetStrategy"}) {
             if (!outbound.isNull(field) && outbound.has(field)) local.put(field, outbound.get(field));
@@ -245,11 +253,41 @@ final class Xray {
             if (users == null || users.length() != 1) return false;
             user = users.optJSONObject(0);
         }
-        Object value = endpoint.opt("port");
-        long port = value instanceof Integer || value instanceof Long ? ((Number) value).longValue() : -1;
-        return user != null && !jsonString(endpoint, "address").trim().isEmpty()
-            && port > 0 && port <= 65535
-            && !jsonString(user, "id").trim().isEmpty();
+        return user != null && validEndpoint(endpoint) && !jsonString(user, "id").trim().isEmpty();
+    }
+
+    private static boolean validEndpoint(JSONObject endpoint) {
+        long port = jsonInteger(endpoint, "port");
+        return !jsonString(endpoint, "address").trim().isEmpty() && port > 0 && port <= 65535;
+    }
+
+    private static boolean validHysteria(JSONObject settings, JSONObject stream) {
+        JSONObject transport = stream.optJSONObject("hysteriaSettings");
+        return jsonInteger(settings, "version") == 2 && validEndpoint(settings)
+            && validHysteriaTls(stream)
+            && transport != null && jsonInteger(transport, "version") == 2
+            && (!transport.has("auth") || transport.opt("auth") instanceof String);
+    }
+
+    private static boolean validHysteriaTls(JSONObject stream) {
+        if (!"tls".equalsIgnoreCase(jsonString(stream, "security"))) return false;
+        if (stream.isNull("tlsSettings")) return true;
+        JSONObject tls = stream.optJSONObject("tlsSettings");
+        if (tls == null || tls.optBoolean("allowInsecure")) return false;
+        if (tls.isNull("certificates")) return true;
+        JSONArray certificates = tls.optJSONArray("certificates");
+        if (certificates == null) return false;
+        for (int i = 0; i < certificates.length(); i++) {
+            JSONObject certificate = certificates.optJSONObject(i);
+            if (certificate == null || !jsonString(certificate, "certificateFile").isEmpty()
+                    || !jsonString(certificate, "keyFile").isEmpty()) return false;
+        }
+        return true;
+    }
+
+    private static long jsonInteger(JSONObject object, String key) {
+        Object value = object.opt(key);
+        return value instanceof Integer || value instanceof Long ? ((Number) value).longValue() : -1;
     }
 
     private static boolean validReality(JSONObject reality) {
@@ -287,7 +325,7 @@ final class Xray {
     }
 
     private static SubscriptionFormat noServers() {
-        return new SubscriptionFormat("В подписке нет подходящих серверов VLESS REALITY.", true);
+        return new SubscriptionFormat("В подписке нет подходящих серверов VLESS REALITY или Hysteria 2.", true);
     }
 
     private static void checkDepth(String text) throws JSONException {
@@ -390,9 +428,12 @@ final class Xray {
         JSONObject socket = stream.optJSONObject("sockopt");
         if (socket == null) socket = new JSONObject();
         String strategy = socket.optString("domainStrategy", "AsIs");
-        if (!strategy.isEmpty() && !"AsIs".equalsIgnoreCase(strategy) && !"UseIP".equalsIgnoreCase(strategy)) return;
-        socket.put("domainStrategy", "UseIP");
-        if (socket.isNull("happyEyeballs")) {
+        // Xray races TCP connections only. QUIC needs an address-family preference at lookup time.
+        boolean quic = "hysteria".equals(transportMethod(stream));
+        if (!strategy.isEmpty() && !"AsIs".equalsIgnoreCase(strategy)
+                && (quic || !"UseIP".equalsIgnoreCase(strategy))) return;
+        socket.put("domainStrategy", quic ? "UseIPv4v6" : "UseIP");
+        if (!quic && socket.isNull("happyEyeballs")) {
             socket.put("happyEyeballs", new JSONObject().put("prioritizeIPv6", false)
                 .put("interleave", 1).put("tryDelayMs", 250).put("maxConcurrentTry", 2));
         }
@@ -568,7 +609,9 @@ final class Xray {
         var outbounds = new JSONArray().put(new JSONObject().put("tag", "blocked").put("protocol", "blackhole"));
         for (int i = 0; i < servers.size(); i++) {
             var source = servers.get(i);
-            if (!"vpn".equals(source.optString("tag")) || !"vless".equals(source.optString("protocol"))) {
+            String protocol = source.optString("protocol");
+            if (!"vpn".equals(source.optString("tag"))
+                    || (!"vless".equals(protocol) && !"hysteria".equals(protocol))) {
                 throw new JSONException("Unsupported probe outbound");
             }
             var outbound = preferIpv4(source, hosts, lookup);

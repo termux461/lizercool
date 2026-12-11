@@ -297,11 +297,11 @@ final class RoutePolicy {
             JSONObject ob = outbounds.getJSONObject(i);
             String tag = ob.optString("tag");
             if (tag.isEmpty()) continue;
-            String protocol = ob.optString("protocol");
+            String protocol = ob.optString("protocol").toLowerCase(Locale.ROOT);
             String local = switch (protocol) {
                 case "freedom" -> "direct";
                 case "blackhole" -> "blocked";
-                case "vless" -> tag.equals(selectedTag) ? "vpn" : "";
+                case "vless", "hysteria" -> tag.equals(selectedTag) ? "vpn" : "";
                 default -> "";
             };
             if (tags.put(tag, local) != null) throw new JSONException("Duplicate provider outbound tag");

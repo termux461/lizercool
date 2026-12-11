@@ -17,7 +17,7 @@ chmod 700 "$work/xray"
 python3 - "$work/configs" <<'PY'
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
-for path in sorted(root.glob("provider-*.json")):
+for path in sorted([*root.glob("provider-*.json"), *root.glob("hysteria-*.json")]):
     config = json.loads(path.read_text())
     config.pop("env", None)
     config["inbounds"] = [
@@ -29,7 +29,7 @@ for path in sorted(root.glob("provider-*.json")):
     ]
     path.write_text(json.dumps(config))
 PY
-for config in "$work"/configs/provider-*.json; do
+for config in "$work"/configs/{provider,hysteria}-*.json; do
   printf 'Native Xray validation: %s\n' "$(basename "$config")"
   "$work/xray" run -test -config "$config"
 done

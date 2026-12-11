@@ -134,6 +134,7 @@ public final class SubscriptionAudit {
         expectRejected("[]", true);
         expectRejected("{\"outbounds\":[]}", true);
         RoutePolicy policy = checkRoutes();
+        checkHysteria(raw, args);
         // Reproduce the user's template, with only a synthetic VLESS endpoint.
         var actualTemplate = new JSONObject().put("outbounds", new JSONArray().put(raw)
             .put(new JSONObject().put("tag", "direct").put("protocol", "freedom"))
@@ -372,6 +373,76 @@ public final class SubscriptionAudit {
         check(Xray.resolveServer(fixed, dualStack).outbound().getJSONObject("streamSettings").getJSONObject("sockopt")
             .getString("domainStrategy").equals("UseIPv6"), "Preserve a transport's explicit IP strategy");
         System.out.println("Xray JSON audit passed for Remnawave templates and local routing.");
+    }
+
+    private static void checkHysteria(JSONObject vless, String[] args) throws Exception {
+        var stream = new JSONObject().put("network", "hysteria").put("security", "tls")
+            .put("tlsSettings", new JSONObject().put("serverName", "hy.example.net"))
+            .put("hysteriaSettings", new JSONObject().put("version", 2).put("auth", "fixture:password"))
+            .put("finalmask", new JSONObject().put("udp", new JSONArray().put(new JSONObject()
+                .put("type", "salamander").put("settings", new JSONObject().put("password", "fixture-mask")))));
+        var outbound = new JSONObject().put("protocol", "hysteria").put("tag", "hy-node")
+            .put("settings", new JSONObject().put("version", 2).put("address", ADDRESS).put("port", 8443))
+            .put("streamSettings", stream);
+        var document = new JSONObject().put("remarks", "🇫🇮 Finland").put("outbounds", new JSONArray().put(outbound))
+            .put("routing", new JSONObject().put("rules", new JSONArray().put(new JSONObject()
+                .put("type", "field").put("domain", new JSONArray().put("domain:example.net")).put("outboundTag", "hy-node"))));
+        var mixed = new JSONArray().put(new JSONObject().put("outbounds", new JSONArray().put(vless))).put(document);
+        var servers = Xray.parseServers(mixed.toString());
+        check(servers.size() == 2, "Keep VLESS and Hysteria 2 in the same subscription");
+        var server = servers.get(1);
+        check(server.transport().equals("hysteria") && server.countryCode().equals("FI")
+                && server.outbound().getString("tag").equals("vpn")
+                && server.outbound().getJSONObject("streamSettings").similar(stream),
+            "Keep Hysteria 2 metadata, TLS, authentication and UDP transport settings");
+        check(!server.routing().restrictiveUnsupported() && server.routing().rules().get(0).tag().equals("vpn"),
+            "Map subscribed Hysteria 2 routes to the VPN outbound");
+
+        var ipv6 = InetAddress.getByName("2001:db8::6");
+        Xray.PeerLookup lookup = host -> new InetAddress[]{ipv6, InetAddress.getByName("192.0.2.10")};
+        var resolved = Xray.resolveServer(server.outbound(), lookup);
+        var resolvedStream = resolved.outbound().getJSONObject("streamSettings");
+        var socket = resolvedStream.getJSONObject("sockopt");
+        check(resolved.hosts().getJSONArray("full:" + ADDRESS).length() == 2
+                && socket.getString("domainStrategy").equals("UseIPv4v6") && !socket.has("happyEyeballs")
+                && resolvedStream.getJSONObject("tlsSettings").getString("serverName").equals("hy.example.net"),
+            "Prefer IPv4 for QUIC resolution, keeping IPv6 fallback and TLS server name");
+        var policy = RoutePolicy.defaults().withProvider(server.routing());
+        var online = Xray.config(resolved, policy, 17, 18081, "fixture");
+        var guard = Xray.guardConfig(policy, 17, resolved, 18081, "fixture");
+        var preflight = Xray.preflightConfig(resolved, 18081, "fixture");
+        var ping = Xray.proxyProbeConfig(servers.stream().map(Xray.Server::outbound).toList(),
+            18081, "fixture", PingEndpoint.CLOUDFLARE, lookup);
+        check(ping.getJSONArray("outbounds").getJSONObject(2).getString("protocol").equals("hysteria")
+                && ping.getJSONObject("routing").getJSONArray("rules").getJSONObject(1).getString("outboundTag").equals("probe-1"),
+            "Route each authenticated ping through its own outbound in a mixed test");
+        check(!server.outbound().getJSONObject("streamSettings").has("sockopt"), "Keep source settings intact");
+        var fixed = new JSONObject(server.outbound().toString());
+        fixed.getJSONObject("streamSettings").put("sockopt", new JSONObject().put("domainStrategy", "UseIP"));
+        var explicit = Xray.resolveServer(fixed, lookup).outbound().getJSONObject("streamSettings");
+        check(explicit.getJSONObject("sockopt").getString("domainStrategy").equals("UseIP"),
+            "Preserve an explicit Hysteria 2 address strategy");
+        if (args.length == 1) {
+            Files.writeString(Path.of(args[0], "hysteria-online.json"), online.toString());
+            Files.writeString(Path.of(args[0], "hysteria-guard.json"), guard.toString());
+            Files.writeString(Path.of(args[0], "hysteria-preflight.json"), preflight.toString());
+            Files.writeString(Path.of(args[0], "hysteria-ping.json"), ping.toString());
+        }
+
+        stream.put("security", "none");
+        expectRejected(document.toString(), false);
+        stream.put("security", "tls");
+        var tls = stream.getJSONObject("tlsSettings").put("allowInsecure", true);
+        expectRejected(document.toString(), false);
+        tls.remove("allowInsecure");
+        stream.getJSONObject("hysteriaSettings").put("version", 1);
+        expectRejected(document.toString(), false);
+        try {
+            Xray.parseServers(mixed.toString(), server.fingerprint());
+            throw new AssertionError("An incomplete Hysteria 2 entry cannot confirm removal");
+        } catch (Xray.SubscriptionFormat failure) {
+            check(!failure.emptyList, "Keep prior confirmation on an incomplete mixed subscription");
+        }
     }
 
     private static void checkIpv4Preference(JSONObject stream) throws Exception {

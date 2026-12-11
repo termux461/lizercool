@@ -856,10 +856,14 @@ public final class MainActivity extends Activity {
     }
 
     private String serverMeta(Xray.Server server) {
-        String transport = "raw".equals(server.transport()) || "tcp".equals(server.transport())
-            ? "TCP" : "grpc".equals(server.transport()) ? "gRPC" : "XHTTP";
+        String protocol = switch (server.transport()) {
+            case "hysteria" -> "Hysteria 2 · QUIC";
+            case "raw", "tcp" -> "VLESS REALITY · TCP";
+            case "grpc" -> "VLESS REALITY · gRPC";
+            default -> "VLESS REALITY · XHTTP";
+        };
         String country = server.country();
-        return (country.isEmpty() ? "" : country + " · ") + "VLESS REALITY · " + transport;
+        return (country.isEmpty() ? "" : country + " · ") + protocol;
     }
 
     private final class ServerRow extends LinearLayout {
