@@ -118,6 +118,8 @@ public final class MainActivity extends Activity {
     private final Map<String, Integer> pingResults = new HashMap<>();
     private PingRun pingRun;
     private AccessLease pingLease;
+    private AccessLease pingLimit;
+    private java.util.function.BiConsumer<String, SubscriptionCheck.Result> pingObserver;
     private final Runnable pingDeadline = this::expirePing;
     private int pingCompleted;
     private String cookie = "";
@@ -1394,6 +1396,21 @@ public final class MainActivity extends Activity {
             : Collections.singletonList(servers.get(selected));
         if (targets.isEmpty()) return;
         pingRun = new PingRun(cookie, targets, all, automatic, store.pingEndpoint());
+        PingRun started = pingRun;
+        pingLimit = account.lease();
+        pingObserver = (session, result) -> {
+            if (!started.session.equals(session)) return;
+            runOnUiThread(() -> {
+                if (pingRun != started) return;
+                pingLimit = AccessLease.latestLimit(pingLimit, result.account() == null ? null : result.account().lease());
+                if (!result.revokedReason(null).isEmpty() || (result.servers() != null && result.servers().isEmpty())
+                        || (pingLease != null && pingLimit.deadline() < pingLease.deadline())) {
+                    cancelPing();
+                    renderPingProgress();
+                }
+            });
+        };
+        SubscriptionCheck.observeProbes(pingObserver);
         pingCompleted = 0;
         main.postDelayed(pingDeadline, all ? PING_ALL_TIMEOUT_MS : PING_SINGLE_TIMEOUT_MS);
         for (var server : targets) pingResults.remove(server.fingerprint());
@@ -1421,7 +1438,12 @@ public final class MainActivity extends Activity {
                     renderPingProgress();
                     return;
                 }
-                pingLease = result.account().lease();
+                pingLease = result.account().lease().cappedBy(pingLimit, now);
+                if (pingLease == null) {
+                    cancelPing();
+                    renderPingProgress();
+                    return;
+                }
                 nextPingGroup(run);
             });
         });
@@ -1449,8 +1471,7 @@ public final class MainActivity extends Activity {
                 pingResults.put(tested.fingerprint(), delay);
             }
             if (pingCompleted == run.targets.size()) {
-                pingRun = null;
-                main.removeCallbacks(pingDeadline);
+                finishPing();
                 if (run.automatic) applyAutoSelection(run);
                 VpnLog.add(run.all ? VpnLog.Event.PING_ALL :
                     delays[0] > 0 ? VpnLog.Event.PING_OK : VpnLog.Event.PING_FAILED);
@@ -1480,10 +1501,16 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void cancelPing() {
+    private void finishPing() {
+        if (pingObserver != null) SubscriptionCheck.removeProbes(pingObserver);
+        pingObserver = null;
         pingRun = null;
-        pingLease = null;
+        pingLimit = pingLease = null;
         main.removeCallbacks(pingDeadline);
+    }
+
+    private void cancelPing() {
+        finishPing();
         ping.cancel();
     }
 

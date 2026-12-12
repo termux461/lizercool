@@ -13,6 +13,8 @@ import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 import javax.net.ssl.SSLException;
@@ -132,6 +134,11 @@ final class SubscriptionCheck {
     private static final ExecutorService uiIo = Executors.newSingleThreadExecutor();
     private static final ExecutorService tunnelIo = Executors.newSingleThreadExecutor();
     private static long lastStarted;
+    // A probe may outlive onStop and must see even partial account replies.
+    private static final CopyOnWriteArrayList<BiConsumer<String, Result>> probes = new CopyOnWriteArrayList<>();
+
+    static void observeProbes(BiConsumer<String, Result> observer) { probes.add(observer); }
+    static void removeProbes(BiConsumer<String, Result> observer) { probes.remove(observer); }
 
     static void request(LizercoolApi api, SessionStore store, String session, String retainFingerprint,
                         boolean forceCatalog, Consumer<Result> completed) {
@@ -199,6 +206,10 @@ final class SubscriptionCheck {
             // Delivery of the authorization result is mandatory even when
             // persisting the UI cache fails.
             try {
+                for (var probe : probes) {
+                    try { probe.accept(session, result); }
+                    catch (RuntimeException | LinkageError failure) { VpnLog.add(VpnLog.Event.WORKER_FAILED); }
+                }
                 for (var observer : observers) {
                     try { observer.callback.accept(result); }
                     catch (RuntimeException | LinkageError failure) {
