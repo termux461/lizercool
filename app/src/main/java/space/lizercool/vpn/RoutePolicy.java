@@ -170,7 +170,7 @@ final class RoutePolicy {
                     try {
                         String normalized = reviewedCidr(value, bits, width);
                         cidrs.add(normalized);
-                    } catch (IllegalArgumentException invalid) { throw new JSONException("Invalid direct CIDR", invalid); }
+                    } catch (IllegalArgumentException invalid) { throw new JSONException("Invalid direct CIDR"); }
                 }
             }
             var direct = providerDomains(data, "directDomains");
@@ -198,7 +198,7 @@ final class RoutePolicy {
             var result = new java.util.TreeSet<String>();
             for (int i = 0; i < array.length(); i++) {
                 try { result.add(catalogHost(array, i)); }
-                catch (IllegalArgumentException invalid) { throw new JSONException("Invalid provider domain", invalid); }
+                catch (IllegalArgumentException invalid) { throw new JSONException("Invalid provider domain"); }
             }
             return Collections.unmodifiableList(new ArrayList<>(result));
         }
