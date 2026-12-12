@@ -481,6 +481,8 @@ public final class TunnelService extends VpnService {
         latestAccountLimit = AccessLease.latestLimit(latestAccountLimit, accountLimit);
         // A UI report may suspend access, but only a fresh service check
         // can install direct routes. Drain any older check after processing denials.
+        if (!serviceCheck && lastProvider.restrictiveUnsupported() && subscriptionChecking
+                && result.confirmedLease(fingerprint, now) != null) recheckRouting = true;
         if (!serviceCheck && current.server != null && !lastProvider.restrictiveUnsupported()
                 && result.routingChanged(fingerprint, lastProvider, now)) {
             store.strictGuard(true);

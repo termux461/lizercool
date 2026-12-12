@@ -41,6 +41,7 @@ final class SessionStore {
     private static final Object DEVICE_LOCK = new Object();
     private static final Set<String> revokedSessions = ConcurrentHashMap.newKeySet();
     private static boolean protectionWriteFailed;
+    private static boolean strictWriteFailed;
     private static boolean previousProtection;
     private static boolean deviceWriteFailed;
     private record SessionCatalog(String session, SubscriptionCheck.Catalog catalog, long order) {}
@@ -242,8 +243,11 @@ final class SessionStore {
     boolean strictGuard() { return prefs.getBoolean("strictGuard", false); }
 
     void strictGuard(boolean enabled) {
-        if (strictGuard() != enabled && !prefs.edit().putBoolean("strictGuard", enabled).commit())
-            VpnLog.add(VpnLog.Event.PROTECTION_STORAGE_FAILED);
+        synchronized (PROTECTION_LOCK) {
+            if (!strictWriteFailed && strictGuard() == enabled) return;
+            strictWriteFailed = !prefs.edit().putBoolean("strictGuard", enabled).commit();
+            if (strictWriteFailed) VpnLog.add(VpnLog.Event.PROTECTION_STORAGE_FAILED);
+        }
     }
 
     boolean protectAfterRestart() {

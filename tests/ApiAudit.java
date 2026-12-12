@@ -312,6 +312,15 @@ public final class ApiAudit {
         if (!store.protectAfterRestart(false) || disk.durable || store.protectAfterRestart()) {
             throw new AssertionError("A later successful manual stop clears the marker");
         }
+        disk.writable = false;
+        store.strictGuard(true);
+        if (!store.strictGuard() || disk.durable) throw new AssertionError("Keep strict mode in memory on disk failure");
+        disk.writable = true;
+        store.strictGuard(true);
+        if (!disk.durable || !new SessionStore(prefs, filesDir).strictGuard())
+            throw new AssertionError("Retry persisting strict guard across service restoration");
+        store.strictGuard(false);
+        if (disk.durable) throw new AssertionError("Clear strict marker after verification");
     }
 
     private static <T> T proxy(Class<T> type, InvocationHandler handler) {
