@@ -390,7 +390,7 @@ public final class TunnelService extends VpnService {
             }
             // The UI cache is not an authorization. Import direct exceptions
             // only after a fresh verification of the selected subscription.
-            lastProvider = RoutePolicy.ProviderRouting.EMPTY;
+            lastProvider = pendingProvider();
             current = new Request(connect.server, connect.fingerprint, policy.withProvider(lastProvider), null, connect.session);
             reconnecting = replacing;
             activeServer = connect.server;
@@ -482,6 +482,7 @@ public final class TunnelService extends VpnService {
         // can install direct routes. Drain any older check after processing denials.
         if (!serviceCheck && current.server != null && !lastProvider.restrictiveUnsupported()
                 && result.routingChanged(fingerprint, lastProvider, now)) {
+            store.strictGuard(true);
             lastProvider = RoutePolicy.ProviderRouting.STRICT;
             current = new Request(current.server, fingerprint, current.policy.withProvider(lastProvider), null, session);
             recheckRouting = subscriptionChecking;
@@ -534,6 +535,7 @@ public final class TunnelService extends VpnService {
             if (fingerprint.isEmpty()) store.selectedServer(session, server.fingerprint());
             if (confirmed != null) {
                 lastProvider = server.routing();
+                store.strictGuard(false);
                 if (routingChanged || !authorized) {
                     VpnLog.add(lastProvider.partial() ? VpnLog.Event.PROVIDER_PARTIAL :
                         lastProvider.rules().isEmpty() ? VpnLog.Event.PROVIDER_EMPTY : VpnLog.Event.PROVIDER_ROUTING);
@@ -1229,8 +1231,12 @@ public final class TunnelService extends VpnService {
         }
     }
 
+    private RoutePolicy.ProviderRouting pendingProvider() {
+        return store.strictGuard() ? RoutePolicy.ProviderRouting.STRICT : RoutePolicy.ProviderRouting.EMPTY;
+    }
+
     private void blockTraffic(String reason) {
-        blockTraffic(reason, RoutePolicy.ProviderRouting.EMPTY);
+        blockTraffic(reason, pendingProvider());
     }
 
     private void blockTraffic(String reason, RoutePolicy.ProviderRouting blockedPolicy) {
@@ -1241,6 +1247,7 @@ public final class TunnelService extends VpnService {
         // Retain only the explicit safe replacement, never another account's
         // direct exceptions. An unsupported restriction keeps a strict guard.
         lastProvider = blockedPolicy;
+        if (blockedPolicy.restrictiveUnsupported()) store.strictGuard(true);
         String notice = rememberProtection(true) ? reason : reason + " · " + PROTECTION_NOT_SAVED;
         try {
             ensureTun(NO_UPSTREAM);

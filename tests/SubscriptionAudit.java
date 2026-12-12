@@ -196,6 +196,8 @@ public final class SubscriptionAudit {
         check(strictGuard.length() == 1 && strictGuard.getJSONObject(0).getString("outboundTag").equals("blocked")
             && policy.withProvider(unknownRestriction).effectiveRules(false).toString().equals(strictGuard.toString()),
             "Unrecognized restrictive provider conditions fail closed in both profiles");
+        check(policy.withProvider(RoutePolicy.ProviderRouting.STRICT).effectiveRules(true).toString().equals(strictGuard.toString()),
+            "A pending strict guard must retain no direct exceptions");
         var profiles = new JSONObject();
         for (var service : RoutePolicy.Service.values()) profiles.put(service.name(), new JSONArray(service.domains));
         var catalog = new JSONObject().put("schema", 1).put("revision", 1).put("services", profiles);

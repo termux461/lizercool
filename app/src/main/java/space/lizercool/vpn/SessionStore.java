@@ -239,6 +239,13 @@ final class SessionStore {
     void dark(boolean enabled) { prefs.edit().putBoolean("dark", enabled).apply(); }
     boolean notificationPrompted() { return prefs.getBoolean("notificationsPrompted", false); }
     void markNotificationPrompted() { prefs.edit().putBoolean("notificationsPrompted", true).apply(); }
+    boolean strictGuard() { return prefs.getBoolean("strictGuard", false); }
+
+    void strictGuard(boolean enabled) {
+        if (strictGuard() != enabled && !prefs.edit().putBoolean("strictGuard", enabled).commit())
+            VpnLog.add(VpnLog.Event.PROTECTION_STORAGE_FAILED);
+    }
+
     boolean protectAfterRestart() {
         synchronized (PROTECTION_LOCK) {
             return protectionWriteFailed ? previousProtection : prefs.getBoolean("protectAfterRestart", false);
