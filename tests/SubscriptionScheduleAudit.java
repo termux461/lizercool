@@ -19,6 +19,12 @@ public final class SubscriptionScheduleAudit {
         expect(schedule, now, 720_000);
         schedule.succeeded(now, now + 120_000, 1);
         expect(schedule, now, 60_000);
+        schedule.shorten(now + 110_000);
+        expect(schedule, now + 10_000, 40_000);
+        schedule.shorten(now + 40_000);
+        expect(schedule, now + 10_000, 20_000);
+        schedule.shorten(now + 120_000);
+        expect(schedule, now + 30_000, 0);
         schedule.succeeded(now, now + 70_000, 0);
         expect(schedule, now, 30_000);
         expect(schedule, now + 29_999, 1);

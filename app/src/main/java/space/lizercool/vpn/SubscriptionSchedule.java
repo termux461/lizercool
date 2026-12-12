@@ -9,14 +9,21 @@ final class SubscriptionSchedule {
     private static final long MAX_RETRY_MS = 15 * 60_000;
 
     private long nextCheck;
+    private long earliestRenewal;
     private long retry = FIRST_RETRY_MS;
 
     long delay(long now) { return Math.max(0, nextCheck - now); }
 
     void succeeded(long now, long deadline, double random) {
         retry = FIRST_RETRY_MS;
+        earliestRenewal = now + MIN_SUCCESS_DELAY_MS;
         long remaining = deadline - now - LEASE_MARGIN_MS;
         nextCheck = now + Math.max(MIN_SUCCESS_DELAY_MS, Math.min(jitter(INTERVAL_MS, random), remaining));
+    }
+
+    void shorten(long deadline) {
+        // Never postpone a retry or restart the 30-second floor on each UI report.
+        nextCheck = Math.min(nextCheck, Math.max(earliestRenewal, deadline - LEASE_MARGIN_MS));
     }
 
     void failed(long now, double random) {
@@ -25,6 +32,7 @@ final class SubscriptionSchedule {
     }
 
     void reset() {
+        earliestRenewal = 0;
         nextCheck = 0;
         retry = FIRST_RETRY_MS;
     }

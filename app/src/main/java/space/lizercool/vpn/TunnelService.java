@@ -546,6 +546,10 @@ public final class TunnelService extends VpnService {
             activeServer = server;
             SocketTarget target = socketTarget;
             if (target != null && !target.guardOnly) socketTarget = new SocketTarget(this, target.network, next);
+            if (!serviceCheck) {
+                subscriptionSchedule.shorten(next.deadline());
+                if (!subscriptionChecking) scheduleSubscriptionCheck(SystemClock.elapsedRealtime());
+            }
             checkExpiry();
             if (current == null) return;
         }
