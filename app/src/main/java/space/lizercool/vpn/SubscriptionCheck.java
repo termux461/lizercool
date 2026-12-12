@@ -49,6 +49,14 @@ final class SubscriptionCheck {
             return targets.stream().allMatch(server -> allowed.contains(server.fingerprint()));
         }
 
+        boolean routingChanged(String fingerprint, RoutePolicy.ProviderRouting previous, long now) {
+            if (confirmedLease(fingerprint, now) == null) return false;
+            for (var server : servers) {
+                if (fingerprint.equals(server.fingerprint())) return !previous.equals(server.routing());
+            }
+            return false;
+        }
+
         AccessLease confirmedLease(String fingerprint, long now) {
             if (sessionExpired || account == null || !account.activeAt(now) || servers == null
                     || servers.stream().noneMatch(server -> server.fingerprint().equals(fingerprint))) return null;

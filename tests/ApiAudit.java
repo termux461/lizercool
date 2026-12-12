@@ -425,6 +425,10 @@ public final class ApiAudit {
             new RoutePolicy.ProviderRule("direct", java.util.Collections.singletonList("domain:ru"),
                 java.util.Collections.emptyList())), false, false);
         var updated = new Xray.Server("One", "raw", old.outbound(), "one", "", changedRoute);
+        if (!confirmedList(poll, List.of(updated)).routingChanged("one", old.routing(), poll)
+                || confirmedList(poll, List.of(updated)).routingChanged("one", changedRoute, poll)
+                || confirmedList(poll, List.of(added)).routingChanged("one", changedRoute, poll))
+            throw new AssertionError("Revalidate changed routing only for a confirmed matching node");
         var verifiedUpdate = catalog.after(confirmedList(poll, List.of(updated, added)), "one", false, poll);
         if (verifiedUpdate.servers().size() != 1 || !verifiedUpdate.servers().get(0).routing().equals(changedRoute)
                 || verifiedUpdate.nextCheck() != due)

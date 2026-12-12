@@ -233,6 +233,7 @@ public final class TunnelService extends VpnService {
     private final SubscriptionSchedule subscriptionSchedule = new SubscriptionSchedule();
     private boolean subscriptionChecking;
     private AccessLease latestAccountLimit;
+    private boolean recheckRouting;
     private LizercoolApi api;
     private boolean authorized;
     private long connectionGeneration;
@@ -477,6 +478,22 @@ public final class TunnelService extends VpnService {
         long now = SystemClock.elapsedRealtime();
         AccessLease accountLimit = result.account() == null ? null : result.account().lease();
         latestAccountLimit = AccessLease.latestLimit(latestAccountLimit, accountLimit);
+        // A UI report may suspend access, but only a fresh service check
+        // can install direct routes. Drain any older check after processing denials.
+        if (!serviceCheck && current.server != null && !lastProvider.restrictiveUnsupported()
+                && result.routingChanged(fingerprint, lastProvider, now)) {
+            lastProvider = RoutePolicy.ProviderRouting.STRICT;
+            current = new Request(current.server, fingerprint, current.policy.withProvider(lastProvider), null, session);
+            recheckRouting = subscriptionChecking;
+            subscriptionSchedule.reset();
+            pauseForRenewal();
+            return;
+        }
+        if (serviceCheck && recheckRouting) {
+            recheckRouting = false;
+            reconcile();
+            return;
+        }
         Xray.Server server = current.server;
         if (serviceCheck && server == null) {
             if (result.servers() != null && result.servers().isEmpty()) {
@@ -495,7 +512,7 @@ public final class TunnelService extends VpnService {
         if (confirmed != null && server.routing().restrictiveUnsupported()) {
             String reason = "Подписка содержит неподдерживаемые ограничивающие правила";
             if (current.policy.killSwitch || systemAlwaysOn())
-                blockTraffic(reason, new RoutePolicy.ProviderRouting(Collections.emptyList(), true, true));
+                blockTraffic(reason, RoutePolicy.ProviderRouting.STRICT);
             else accessLost(reason);
             return;
         }
@@ -1354,6 +1371,7 @@ public final class TunnelService extends VpnService {
         subscriptionTimer = null;
         subscriptionChecking = false;
         latestAccountLimit = null;
+        recheckRouting = false;
         subscriptionSchedule.reset();
         networkChange = retry = null;
         releaseCellular();

@@ -277,6 +277,7 @@ final class RoutePolicy {
         ProviderRouting(List<ProviderRule> rules, boolean partial, boolean restrictiveUnsupported) {
             this(rules, partial, restrictiveUnsupported, false);
         }
+        static final ProviderRouting STRICT = new ProviderRouting(Collections.emptyList(), true, true);
         static final ProviderRouting EMPTY = new ProviderRouting(Collections.emptyList(), false, false);
         ProviderRouting { rules = Collections.unmodifiableList(new ArrayList<>(rules)); }
     }
