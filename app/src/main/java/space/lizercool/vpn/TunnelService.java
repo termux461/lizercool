@@ -246,6 +246,7 @@ public final class TunnelService extends VpnService {
     private SessionStore store;
     private boolean coreRunning;
     private Network guardNetwork;
+    private List<String> guardDns;
     private RoutePolicy guardPolicy;
     private RoutePolicy.ProviderRouting lastProvider = RoutePolicy.ProviderRouting.EMPTY;
     private int processedStartId;
@@ -1180,6 +1181,7 @@ public final class TunnelService extends VpnService {
 
     private void stopCore() throws Exception {
         guardNetwork = null;
+        guardDns = null;
         guardPolicy = null;
         socketTarget = null;
         cancel(routeConfirmation);
@@ -1293,7 +1295,8 @@ public final class TunnelService extends VpnService {
                 selected = entry.getKey();
             }
         }
-        if (selected != null && selected.equals(guardNetwork) && guardPolicy != null
+        List<String> resolvers = selected == null ? Collections.emptyList() : bootstrapDns(links.get(selected).properties);
+        if (selected != null && selected.equals(guardNetwork) && resolvers.equals(guardDns) && guardPolicy != null
                 && guardPolicy.catalog.sameRoutes(policy.catalog) && guardPolicy.provider.equals(policy.provider) && guardPolicy.dns == policy.dns
                 && socketTarget != null && coreRunning) return;
         if (!stopCoreQuietly()) {
@@ -1313,7 +1316,7 @@ public final class TunnelService extends VpnService {
             }
             // Bind native bootstrap DNS to the current physical link as in
             // startNative; never retain another network's resolver.
-            installBootstrapDns(PROTECTOR, bootstrapDns(links.get(selected).properties), 0);
+            installBootstrapDns(PROTECTOR, resolvers, 0);
             try (var borrowed = ParcelFileDescriptor.dup(tun.getFileDescriptor())) {
                 if (Build.VERSION.SDK_INT >= 30) {
                     int flags = Os.fcntlInt(borrowed.getFileDescriptor(), OsConstants.F_GETFL, 0);
@@ -1324,6 +1327,7 @@ public final class TunnelService extends VpnService {
                 Xray.start(config);
             }
             guardNetwork = selected;
+            guardDns = resolvers;
             guardPolicy = policy;
             VpnLog.add(VpnLog.Event.GUARD_STARTED);
         } catch (Exception | LinkageError unavailable) {
