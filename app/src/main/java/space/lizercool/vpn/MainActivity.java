@@ -1407,7 +1407,7 @@ public final class MainActivity extends Activity {
         SubscriptionCheck.request(api, store, run.session, retained, false, result -> {
             TunnelService.subscriptionRefreshed(run.session, retained, result);
             runOnUiThread(() -> {
-                if (isDestroyed() || !cookie.equals(run.session)) return;
+                if (isDestroyed() || busy || pingRun != run || !cookie.equals(run.session)) return;
                 syncCatalog();
                 scheduleSubscriptionRefresh();
                 if (pingRun != run) return;
@@ -2082,8 +2082,12 @@ public final class MainActivity extends Activity {
             }
             boolean remoteConfirmed = revoked;
             runOnUiThread(() -> {
-                if (isDestroyed() || !cookie.equals(saved)) return;
+                if (isDestroyed()) return;
                 busy = false;
+                if (!cookie.equals(saved) && !cookie.isEmpty()) {
+                    render();
+                    return;
+                }
                 if (cleared) {
                     clearAccount();
                     page = "home";
