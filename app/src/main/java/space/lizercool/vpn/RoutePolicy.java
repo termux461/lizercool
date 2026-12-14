@@ -35,13 +35,15 @@ final class RoutePolicy {
     }
 
     enum Kind {
-        DOMAIN("Домен", "example.org"), ZONE("Доменная зона", ".рф"),
+        DOMAIN("Домен", "example.org"), ZONE("Доменная зона", ".example.org"),
         IP("IP или подсеть", "192.0.2.10 или 2001:db8::/32"), LAN("Локальные сети", ""),
         RU_DOMAINS("Российские домены", "");
         final String label;
         final String example;
         Kind(String label, String example) { this.label = label; this.example = example; }
-        boolean takesValue() { return !example.isEmpty(); }
+
+        // Built-in routes remain readable in old preferences, but are never user choices.
+        static final List<Kind> MANUAL = immutableList(DOMAIN, ZONE, IP);
     }
 
     enum Service {
@@ -251,6 +253,8 @@ final class RoutePolicy {
                 case LAN, RU_DOMAINS -> "";
             };
         }
+        boolean manual() { return Kind.MANUAL.contains(kind); }
+
         String display() {
             return switch (kind) {
                 case DOMAIN -> IDN.toUnicode(value);
@@ -475,6 +479,20 @@ final class RoutePolicy {
 
     RoutePolicy withSettings(List<Rule> rules, Action fallback, boolean killSwitch, Dns dns) {
         return new RoutePolicy(rules, fallback, killSwitch, dns, services, catalog, provider);
+    }
+
+    // Indices refer to the full persisted list, including any legacy built-in entries.
+    // A negative index adds a rule. A null replacement removes an existing rule.
+    RoutePolicy withManualRule(int index, Rule replacement) {
+        if ((replacement != null && !replacement.manual()) || (index >= 0 && !rules.get(index).manual())
+                || (index < 0 && replacement == null)) {
+            throw new IllegalArgumentException("Изменить можно только своё правило.");
+        }
+        var updated = new ArrayList<>(rules);
+        if (index < 0) updated.add(replacement);
+        else if (replacement == null) updated.remove(index);
+        else updated.set(index, replacement);
+        return withSettings(updated, fallback, killSwitch, dns);
     }
 
     RoutePolicy withCatalog(Catalog value) {

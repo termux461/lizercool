@@ -33,9 +33,9 @@
     <string name="ping_endpoint_option">%1$s\n%2$s</string>
     <string name="subscription_refresh_servers">Обновить серверы</string>
     <string name="subscription_refreshing">Обновляем…</string>
+    <string name="subscription_expiry">Срок подписки · %1$s</string>
+    <string name="subscription_refreshed">Обновлено · %1$s</string>
     <string name="subscription_date_unknown">—</string>
     <string name="subscription_auto_refresh">Автообновление серверов</string>
-    <string name="route_local_networks_hint">Частные и link-local адреса IPv4 и IPv6.</string>
-    <string name="route_russian_domains_hint">11 российских доменных зон и домены из профилей сервисов. Если имя скрыто или приложение обращается по IP, действуют правила для IP и остального трафика.</string>
     <string name="update_progress_percent">%1$d%%</string>
 </resources>

@@ -187,11 +187,9 @@ public final class TunnelService extends VpnService {
 
     static String systemProtection() {
         TunnelService service = runningService;
-        String how = "Значок шестерёнки рядом с Lizercool в настройках VPN Android → Постоянный VPN → "
-            + "Блокировать подключения без VPN. Только Android может сохранить блокировку при остановке процесса или перезагрузке.";
-        if (service == null || Build.VERSION.SDK_INT < 29) return how;
-        if (service.isAlwaysOn() && service.isLockdownEnabled()) return "Android блокирует подключения без VPN";
-        return "Системная блокировка выключена. " + how;
+        if (service == null || Build.VERSION.SDK_INT < 29) return "Настроить постоянный VPN";
+        return service.isAlwaysOn() && service.isLockdownEnabled()
+            ? "Android блокирует подключения без VPN" : "Блокировка без VPN выключена";
     }
 
     static Network upstreamNetwork() {

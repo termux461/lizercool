@@ -2,8 +2,26 @@
     <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:windowActionModeOverlay">true</item>
-        <item name="android:colorAccent">#5636D4</item>
+        <item name="android:colorAccent">#5938C7</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowBackground">#1B1727</item>
+        <item name="android:windowBackground">#0E101C</item>
+    </style>
+
+    <style name="DialogDark" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#BBAAFF</item>
+        <item name="android:colorBackground">#1A1D30</item>
+        <item name="android:windowBackground">@drawable/dialog_background</item>
+        <item name="android:buttonBarButtonStyle">@style/DialogAction</item>
+    </style>
+    <style name="DialogLight" parent="android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">#5938C7</item>
+        <item name="android:colorBackground">#FFFFFF</item>
+        <item name="android:windowBackground">@drawable/dialog_background</item>
+        <item name="android:buttonBarButtonStyle">@style/DialogAction</item>
+    </style>
+    <style name="DialogAction" parent="android:style/Widget.Material.Button.Borderless">
+        <item name="android:textColor">?android:attr/colorAccent</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:minHeight">48dp</item>
     </style>
 </resources>

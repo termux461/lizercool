@@ -10,7 +10,10 @@ import android.view.View;
 // Each instance is created in Java with its glyph and semantic color.
 @SuppressLint("ViewConstructor")
 final class VpnIcon extends View {
-    enum Glyph { SHIELD, SERVERS, ROUTES, SETTINGS, POWER, CHECK, RETRY, ALERT, DOWNLOAD, CLOSE, SUN, MOON, GLOBE, AUTO, STAR, STAR_FILLED }
+    enum Glyph {
+        SHIELD, SERVERS, ROUTES, SETTINGS, POWER, CHECK, RETRY, ALERT, DOWNLOAD, CLOSE, SUN, MOON, GLOBE,
+        AUTO, STAR, STAR_FILLED, NEXT, BACK, EXTERNAL, INFO, KEY, PING, LOGS, TILE, LOCK, EDIT
+    }
 
     private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path();
@@ -94,6 +97,51 @@ final class VpnIcon extends View {
                 lines(canvas, 12, 4, 12, 15);
                 lines(canvas, 8, 11, 12, 15, 16, 11);
                 lines(canvas, 4, 16, 4, 20, 20, 20, 20, 16);
+            }
+            case NEXT -> lines(canvas, 9, 6, 15, 12, 9, 18);
+            case BACK -> {
+                lines(canvas, 10, 5, 3, 12, 10, 19);
+                lines(canvas, 3, 12, 21, 12);
+            }
+            case EXTERNAL -> {
+                lines(canvas, 6, 18, 18, 6);
+                lines(canvas, 7, 6, 18, 6, 18, 17);
+            }
+            case INFO -> {
+                canvas.drawCircle(12, 12, 9, line);
+                lines(canvas, 12, 11, 12, 16);
+                lines(canvas, 12, 7.5f, 12, 7.6f);
+            }
+            case KEY -> {
+                canvas.drawCircle(8.5f, 15.5f, 5, line);
+                lines(canvas, 12, 12, 20, 4);
+                lines(canvas, 18, 6, 21, 9);
+                lines(canvas, 15, 9, 17, 11);
+            }
+            case PING -> lines(canvas, 2, 12, 7, 12, 10, 4, 14, 20, 17, 12, 22, 12);
+            case LOGS -> {
+                canvas.drawRoundRect(4, 3, 20, 21, 3, 3, line);
+                lines(canvas, 8, 8, 16, 8);
+                lines(canvas, 8, 12, 16, 12);
+                lines(canvas, 8, 16, 13, 16);
+            }
+            case TILE -> {
+                canvas.drawRoundRect(3, 3, 10, 10, 2, 2, line);
+                canvas.drawRoundRect(14, 3, 21, 10, 2, 2, line);
+                canvas.drawRoundRect(3, 14, 10, 21, 2, 2, line);
+                lines(canvas, 14, 17.5f, 21, 17.5f);
+                lines(canvas, 17.5f, 14, 17.5f, 21);
+            }
+            case LOCK -> {
+                canvas.drawRoundRect(4, 10, 20, 21, 3, 3, line);
+                canvas.drawArc(7, 2.5f, 17, 12.5f, 180, 180, false, line);
+                lines(canvas, 7, 7.5f, 7, 10);
+                lines(canvas, 17, 7.5f, 17, 10);
+                lines(canvas, 12, 14, 12, 17);
+            }
+            case EDIT -> {
+                lines(canvas, 4, 20, 5, 15, 17, 3, 21, 7, 9, 19, 4, 20);
+                lines(canvas, 14, 6, 18, 10);
             }
             case CLOSE -> {
                 lines(canvas, 6, 6, 18, 18);

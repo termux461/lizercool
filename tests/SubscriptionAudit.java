@@ -510,6 +510,30 @@ public final class SubscriptionAudit {
             && defaults.rules.get(1).kind() == RoutePolicy.Kind.LAN,
             "Fresh installs route Russian domains and local networks directly");
 
+        check(RoutePolicy.Kind.MANUAL.equals(Arrays.asList(RoutePolicy.Kind.DOMAIN, zone, ip))
+            && defaults.rules.stream().noneMatch(RoutePolicy.Rule::manual),
+            "Only domain, zone and IP rules are offered in the editor");
+        var custom = new RoutePolicy.Rule(zone, ".example.org", direct, true);
+        var added = defaults.withManualRule(-1, custom);
+        var edited = added.withManualRule(2, new RoutePolicy.Rule(ip, "192.0.2.19/24", vpn, false));
+        check(edited.rules.get(2).value().equals("192.0.2.0/24") && !edited.rules.get(2).enabled()
+            && edited.withManualRule(2, null).toJson().toString().equals(defaults.toJson().toString()),
+            "Manual edits use original indices and preserve mandatory routes");
+        for (int i = 0; i < defaults.rules.size(); i++) {
+            try {
+                added.withManualRule(i, null);
+                throw new AssertionError("Deleted a built-in route");
+            } catch (IllegalArgumentException expected) { }
+            try {
+                added.withManualRule(2, defaults.rules.get(i));
+                throw new AssertionError("Converted a manual route to a hidden entry");
+            } catch (IllegalArgumentException expected) { }
+        }
+        try {
+            added.withManualRule(-1, new RoutePolicy.Rule(zone, "EXAMPLE.ORG.", vpn, true));
+            throw new AssertionError("Accepted duplicate manual zone");
+        } catch (IllegalArgumentException expected) { }
+
         JSONObject legacy = new JSONObject().put("fallback", "DIRECT").put("killSwitch", false).put("lanDirect", true)
             .put("rules", new JSONArray().put(new JSONObject().put("zone", true).put("value", "com")
                 .put("action", "VPN").put("enabled", false)));
@@ -519,6 +543,10 @@ public final class SubscriptionAudit {
             && restored.rules.get(0).kind() == zone && !restored.rules.get(0).enabled()
             && restored.rules.get(1).kind() == RoutePolicy.Kind.LAN && restored.rules.get(1).action() == direct,
             "Preserve explicit legacy .com, fallback and LAN choices");
+        var changed = restored.withManualRule(0, custom);
+        check(changed.rules.get(0).equals(custom) && changed.rules.get(1).equals(restored.rules.get(1))
+            && !changed.killSwitch && changed.fallback == direct,
+            "Do not assume built-in entries come before a legacy manual rule");
         legacy.remove("lanDirect");
         check(RoutePolicy.fromJson(legacy).rules.size() == 1, "Do not add default LAN bypass to legacy user settings");
         for (String invalid : Arrays.asList("example.org", "2001::/129", "192.0.2.1/33", "192.0.256.1", "fe80::1%wlan0")) {
