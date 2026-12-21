@@ -55,6 +55,7 @@ public final class SubscriptionAudit {
 
         expectRejected("{\"outbounds\":[{\"protocol\":\"vless\"}]}", false);
 
+        checkVlessRoutes(args);
         var raw = server("tcp", true);
         var grpc = server("grpc", false);
         var xhttp = server("xhttp", false);
@@ -375,6 +376,53 @@ public final class SubscriptionAudit {
         check(Xray.resolveServer(fixed, dualStack).outbound().getJSONObject("streamSettings").getJSONObject("sockopt")
             .getString("domainStrategy").equals("UseIPv6"), "Preserve a transport's explicit IP strategy");
         System.out.println("Xray JSON audit passed for Remnawave templates and local routing.");
+    }
+
+    private static JSONObject vlessUser(JSONObject outbound) throws Exception {
+        var settings = outbound.getJSONObject("settings");
+        return settings.has("vnext") ? settings.getJSONArray("vnext").getJSONObject(0)
+            .getJSONArray("users").getJSONObject(0) : settings;
+    }
+
+    private static void checkVlessRoutes(String[] args) throws Exception {
+        for (boolean legacy : new boolean[]{false, true}) {
+            var first = server("xhttp", legacy);
+            var second = server("xhttp", legacy);
+            var embedded = server("xhttp", legacy);
+            vlessUser(first).put("routeId", "42001");
+            vlessUser(second).put("routeId", 42002);
+            vlessUser(embedded).put("id", ID.replace("4000", "a411"));
+            var doc = new JSONObject().put("outbounds", new JSONArray().put(first).put(second).put(embedded));
+            var routes = Xray.parseServers(doc.toString());
+            check(routes.size() == 2, "Deduplicate by effective route, even on a shared endpoint");
+            check(routes.get(0).routeId() == 42001 && routes.get(1).routeId() == 42002,
+                "Display the unsigned route encoded in each UUID");
+            var ping = Xray.proxyProbeConfig(List.of(routes.get(0).outbound(), routes.get(1).outbound()),
+                18081, "test", PingEndpoint.CLOUDFLARE, host -> new InetAddress[]{InetAddress.getLoopbackAddress()});
+            if (legacy && args.length == 1) Files.writeString(Path.of(args[0], "routes.json"), ping.toString());
+            for (int i = 0; i < 2; i++) {
+                var user = vlessUser(ping.getJSONArray("outbounds").getJSONObject(i + 1));
+                check(!user.has("routeId") && user.getString("id").equals(ID.replace("4000", i == 0 ? "a411" : "a412")),
+                    "Probe must use the exact routed UUID");
+            }
+            var single = new JSONObject().put("outbounds", new JSONArray().put(first));
+            for (int route : new int[]{0, 65535}) {
+                vlessUser(first).put("routeId", route);
+                var parsed = Xray.parseServers(single.toString()).get(0);
+                check(parsed.routeId() == route && vlessUser(parsed.outbound()).getString("id").equals(ID.replace("4000", route == 0 ? "0000" : "ffff")),
+                    "Support both unsigned route boundaries");
+            }
+            for (Object bad : new Object[]{-1, 65536, "1.2", 1.5, true, "abcd", JSONObject.NULL}) {
+                vlessUser(first).put("routeId", bad);
+                expectRejected(single.toString(), false);
+            }
+            vlessUser(first).put("id", "custom-id").put("routeId", 12);
+            expectRejected(single.toString(), false);
+            vlessUser(first).remove("routeId");
+            var custom = Xray.parseServers(single.toString()).get(0);
+            check(custom.routeId() == -1 && vlessUser(custom.outbound()).getString("id").equals("custom-id"),
+                "Keep custom Xray IDs without an override");
+        }
     }
 
     private static void checkHysteria(JSONObject vless, String[] args) throws Exception {
