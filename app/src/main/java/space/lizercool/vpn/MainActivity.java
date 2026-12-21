@@ -993,7 +993,9 @@ public final class MainActivity extends Activity {
             default -> "VLESS REALITY · XHTTP";
         };
         String country = server.country();
-        return (country.isEmpty() ? "" : country + " · ") + protocol;
+        int route = server.routeId();
+        return (country.isEmpty() ? "" : country + " · ") + protocol
+            + (route < 0 ? "" : " · Маршрут " + route);
     }
 
     private final class ServerRow extends LinearLayout {

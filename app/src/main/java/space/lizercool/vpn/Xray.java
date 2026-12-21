@@ -31,6 +31,15 @@ final class Xray {
         Server(String name, String transport, JSONObject outbound, String fingerprint, String countryCode) {
             this(name, transport, outbound, fingerprint, countryCode, RoutePolicy.ProviderRouting.EMPTY);
         }
+
+        int routeId() {
+            if (!"vless".equals(outbound.optString("protocol"))) return -1;
+            var user = vlessUser(outbound.optJSONObject("settings"));
+            if (user == null) return -1;
+            var match = VLESS_UUID.matcher(jsonString(user, "id"));
+            return match.matches() ? Integer.parseInt(match.group(1), 16) : -1;
+        }
+
         String country() {
             return countryCode.isEmpty() ? "" : new Locale("", countryCode).getDisplayCountry(new Locale("ru"));
         }
@@ -123,6 +132,11 @@ final class Xray {
             for (int i = 0; i < outbounds.length(); i++) {
                 JSONObject outbound = outbounds.getJSONObject(i);
                 if (jsonString(outbound, "protocol").isEmpty()) throw new JSONException("Missing outbound protocol");
+                if ("vless".equalsIgnoreCase(jsonString(outbound, "protocol"))
+                        && !applyVlessRoute(vlessUser(outbound.optJSONObject("settings")))) {
+                    incomplete = true;
+                    continue;
+                }
                 boolean full = servers.size() == MAX_SERVERS;
                 Server server = readOutbound(outbound, remarks, servers.size() + 1);
                 if (server == null) {
@@ -161,7 +175,7 @@ final class Xray {
         if (stream == null || settings == null) return true;
         String security = jsonString(stream, "security");
         return security.isEmpty() || ("reality".equalsIgnoreCase(security)
-            && (!validReality(stream.optJSONObject("realitySettings")) || !hasEndpoint(settings)));
+            && (!validReality(stream.optJSONObject("realitySettings")) || vlessUser(settings) == null));
     }
 
     private static Server readOutbound(JSONObject outbound, String remarks, int number) throws JSONException {
@@ -177,9 +191,10 @@ final class Xray {
             if (!method.equals("hysteria") || !validHysteria(settings, stream)) return null;
         } else {
             if (!"reality".equalsIgnoreCase(stream.optString("security"))
-                    || !validReality(stream.optJSONObject("realitySettings")) || !hasEndpoint(settings)
+                    || !validReality(stream.optJSONObject("realitySettings"))
                     || !Arrays.asList("grpc", "xhttp", "splithttp", "raw", "tcp").contains(method)
                     || (isXhttp(method) && !validDownloadStream(stream))) return null;
+            if (vlessUser(settings) == null) return null;
         }
 
         JSONObject local = new JSONObject().put("tag", "vpn").put("protocol", protocol)
@@ -241,19 +256,39 @@ final class Xray {
             && port > 0 && port <= 65535;
     }
 
-    private static boolean hasEndpoint(JSONObject settings) {
+    private static final java.util.regex.Pattern VLESS_UUID = java.util.regex.Pattern.compile(
+        "(?i)[0-9a-f]{8}-?[0-9a-f]{4}-?([0-9a-f]{4})-?[0-9a-f]{4}-?[0-9a-f]{12}");
+
+    // Xray reads the route from UUID bytes 6 and 7, in network order.
+    // Normalize before fingerprinting so probes and connections use the same identity.
+    private static boolean applyVlessRoute(JSONObject user) throws JSONException {
+        if (user == null || !user.has("routeId")) return true;
+        String digits = jsonString(user, "routeId");
+        long route = digits.matches("[0-9]{1,5}") ? Long.parseLong(digits) : jsonInteger(user, "routeId");
+        String id = jsonString(user, "id");
+        var match = VLESS_UUID.matcher(id);
+        if (route < 0 || route > 65535 || !match.matches()) return false;
+        String hex = String.format(Locale.ROOT, "%04x", route);
+        user.put("id", id.substring(0, match.start(1)) + hex + id.substring(match.end(1)));
+        user.remove("routeId");
+        return true;
+    }
+
+    private static JSONObject vlessUser(JSONObject settings) {
+        if (settings == null) return null;
         JSONObject endpoint = settings;
         JSONObject user = settings;
         if (jsonString(settings, "address").isEmpty()) {
             JSONArray list = settings.optJSONArray("vnext");
-            if (list == null || list.length() != 1) return false;
+            if (list == null || list.length() != 1) return null;
             endpoint = list.optJSONObject(0);
-            if (endpoint == null) return false;
+            if (endpoint == null) return null;
             JSONArray users = endpoint.optJSONArray("users");
-            if (users == null || users.length() != 1) return false;
+            if (users == null || users.length() != 1) return null;
             user = users.optJSONObject(0);
         }
-        return user != null && validEndpoint(endpoint) && !jsonString(user, "id").trim().isEmpty();
+        if (user == null || !validEndpoint(endpoint) || jsonString(user, "id").trim().isEmpty()) return null;
+        return user;
     }
 
     private static boolean validEndpoint(JSONObject endpoint) {

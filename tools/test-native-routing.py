@@ -2,7 +2,8 @@
 
 The Android TUN becomes SOCKS. Native VPN is replaced by blackhole for
 negative traffic tests, and by an isolated labeled fixture for route-oracle
-tests. This does not exercise Android socket protection, VLESS or QUIC.
+tests. VLESS route IDs are tested separately over local TCP. Android socket protection
+and QUIC are not exercised.
 """
 import contextlib
 import copy
@@ -107,7 +108,7 @@ def running(config, name):
                 except OSError:
                     time.sleep(.05)
             else:
-                raise AssertionError(f"{name}: no SOCKS listener")
+                raise AssertionError(f"{name}: no inbound listener")
             yield port
             if proc.poll() is not None:
                 raise AssertionError(f"{name}: Xray exited during test")
@@ -134,6 +135,33 @@ vpn = make_server(b"route-vpn")
 blocked = make_server(b"route-blocked")
 secure = make_server(b"route-direct", tls_server_context)
 try:
+    # Only replace the transport and endpoint. Exercise the app-generated VLESS
+    # identities against a single account with two server-side routes.
+    def loopback_target(tag, server):
+        return {"protocol": "freedom", "tag": tag, "settings": {
+            "redirect": f"127.0.0.1:{server.server_port}",
+            "finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"], "port": server.server_port}],
+        }}
+
+    listener = {
+        "inbounds": [{"listen": "127.0.0.1", "protocol": "vless", "settings": {
+            "decryption": "none", "clients": [{"id": "00000000-0000-4000-8000-000000000001"}]}}],
+        "outbounds": [{"protocol": "blackhole", "tag": "fallback"},
+                      loopback_target("first", direct), loopback_target("second", vpn)],
+        "routing": {"rules": [{"vlessRoute": 42001, "outboundTag": "first"},
+                              {"vlessRoute": 42002, "outboundTag": "second"}]},
+    }
+    probes = json.loads((config_dir / "routes.json").read_text())["outbounds"]
+    with running(listener, "vless-listener") as peer:
+        for outbound, expected in zip(probes[1:], (b"route-direct", b"route-vpn"), strict=True):
+            outbound.pop("streamSettings")
+            outbound["settings"]["vnext"][0].update(address="127.0.0.1", port=peer)
+            client = {"inbounds": [{"listen": "127.0.0.1", "protocol": "socks"}], "outbounds": [outbound]}
+            with running(client, outbound["tag"]) as port:
+                if request(port, "127.0.0.1", "test.example", 80, True) != expected:
+                    raise AssertionError(f"Wrong VLESS route for {outbound['tag']}")
+    print("Native VLESS route IDs reached distinct endpoints", flush=True)
+
     for profile in ("online", "guard", "strict", "strict-online"):
         strict = profile.startswith("strict")
         config = json.loads((config_dir / f"provider-{profile}.json").read_text())
